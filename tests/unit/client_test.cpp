@@ -1,6 +1,7 @@
 #include <binance/client.hpp>
 
 #include "http.hpp"
+#include "websocket.hpp"
 
 #include <gtest/gtest.h>
 
@@ -24,7 +25,15 @@ namespace binance::detail {
 std::string hmac_sha256_hex(std::string_view key, std::string_view data);
 Result<std::string> ed25519_sign_base64(std::string_view pem, std::string_view data);
 Result<std::vector<Instrument>> parse_exchange_info(Market market, std::string_view json,
-                                                    std::vector<RateLimit>* limits);
+                                                    std::vector<net::RateLimit>* limits);
+std::optional<Error> note_http_response(net::RateLimiter& limiter, const std::string& host,
+                                        const net::HttpResponse& res,
+                                        net::RateLimiter::TimePoint now);
+std::string ws_api_message(std::uint64_t id, std::string_view method, std::string_view params_json);
+std::optional<std::uint64_t> ws_api_id(std::string_view msg);
+Result<int> note_ws_api_response(net::RateLimiter& limiter, const std::string& key,
+                                 std::string_view msg, net::RateLimiter::TimePoint now);
+net::WsProtocol stream_protocol(Market market);
 Result<std::vector<Candle>> parse_klines(std::string_view json, Timestamp now);
 Result<Candle> parse_kline_event(std::string_view json);
 Result<std::optional<Trade>> parse_agg_trades_rest(std::string_view json, std::string_view symbol);
@@ -139,7 +148,7 @@ TEST(Parse, FuturesExchangeInfo) {
        {"symbol":"OLDUSDT","contractType":"PERPETUAL","status":"SETTLING",
         "baseAsset":"OLD","quoteAsset":"USDT","filters":[]}]})";
 
-    std::vector<detail::RateLimit> limits;
+    std::vector<net::RateLimit> limits;
     auto r = detail::parse_exchange_info(Market::Futures, json, &limits);
     ASSERT_TRUE(r.ok()) << r.error().message;
     ASSERT_EQ(r->size(), 2u);
@@ -161,9 +170,9 @@ TEST(Parse, FuturesExchangeInfo) {
     ASSERT_EQ(limits.size(), 3u);
     EXPECT_EQ(limits[0].interval, 1min);
     EXPECT_EQ(limits[0].max, 2400);
-    EXPECT_FALSE(limits[0].counts_orders);
+    EXPECT_EQ(limits[0].bucket, 0);  // request weight
     EXPECT_EQ(limits[2].interval, 10s);
-    EXPECT_TRUE(limits[2].counts_orders);
+    EXPECT_EQ(limits[2].bucket, 1);  // orders
 }
 
 TEST(Parse, SpotExchangeInfo) {
@@ -178,7 +187,7 @@ TEST(Parse, SpotExchangeInfo) {
           {"filterType":"NOTIONAL","minNotional":"0.00010000","applyMinToMarket":true,"maxNotional":"9000000.00000000"},
           {"filterType":"MAX_NUM_ORDERS","maxNumOrders":200},
           {"filterType":"MAX_NUM_ALGO_ORDERS","maxNumAlgoOrders":5}]}]})";
-    std::vector<detail::RateLimit> limits;
+    std::vector<net::RateLimit> limits;
     auto r = detail::parse_exchange_info(Market::Spot, json, &limits);
     ASSERT_TRUE(r.ok()) << r.error().message;
     ASSERT_EQ(r->size(), 1u);
@@ -190,6 +199,211 @@ TEST(Parse, SpotExchangeInfo) {
     EXPECT_EQ(e.max_num_algo_orders, 5);
     EXPECT_TRUE(e.contract_type.empty());
     EXPECT_TRUE(limits.empty());  // RAW_REQUESTS is not tracked
+}
+
+// --- Binance on the transport layer: rate limits, stream messages, WebSocket API ---------------
+
+namespace {
+
+const std::string kHost = "fapi.binance.com";
+constexpr int kWeight = 0;  // RateLimiter buckets, as client.cpp uses them
+constexpr int kOrders = 1;
+
+/// 2024-01-01 00:00:00 UTC + offset; aligned to minute boundaries.
+net::RateLimiter::TimePoint at(std::chrono::milliseconds offset) {
+    return net::RateLimiter::TimePoint{std::chrono::milliseconds{1'704'067'200'000}} + offset;
+}
+
+net::HttpResponse response(unsigned status,
+                           std::vector<std::pair<std::string, std::string>> headers) {
+    net::HttpResponse r;
+    r.status = status;
+    r.headers = std::move(headers);
+    return r;
+}
+
+/// What the transport hands to message callbacks: the text with readable bytes after it.
+struct Padded {
+    explicit Padded(std::string_view text)
+        : size(text.size()), buf(std::string(text) + std::string(net::kMessagePadding, ' ')) {}
+    std::string_view view() const { return std::string_view(buf).substr(0, size); }
+    std::size_t size;
+    std::string buf;
+};
+
+}  // namespace
+
+TEST(RateRules, HeadersCorrectUsage) {
+    net::RateLimiter lim(1.0);
+    lim.set_limits(kHost, {{1min, 2400, kWeight}, {10s, 300, kOrders}});
+    auto e = detail::note_http_response(lim, kHost,
+                                        response(200, {{"content-type", "application/json"},
+                                                       {"x-mbx-used-weight-1m", "1500"},
+                                                       {"x-mbx-order-count-10s", "12"}}),
+                                        at(5s));
+    EXPECT_FALSE(e.has_value());
+    EXPECT_EQ(lim.used(kHost, 1min, kWeight, at(5s)), 1500);
+    EXPECT_EQ(lim.used(kHost, 10s, kOrders, at(5s)), 12);
+    // Header for an unconfigured window is ignored.
+    (void)detail::note_http_response(lim, kHost, response(200, {{"x-mbx-used-weight-1d", "5"}}),
+                                     at(5s));
+    EXPECT_EQ(lim.used(kHost, 1min, kWeight, at(5s)), 1500);
+    // Futures writes the minute as "1M".
+    (void)detail::note_http_response(lim, kHost, response(200, {{"x-mbx-used-weight-1M", "1600"}}),
+                                     at(6s));
+    EXPECT_EQ(lim.used(kHost, 1min, kWeight, at(6s)), 1600);
+}
+
+TEST(RateRules, OrdersCountAgainstBothLimits) {
+    // What Client sends for an order of weight 1: one weight unit and one order.
+    net::RateLimiter lim(1.0);
+    lim.set_limits(kHost, {{1min, 1000, kWeight}, {10s, 2, kOrders}});
+    const std::vector<net::RateCost> order{{kWeight, 1}, {kOrders, 1}};
+    EXPECT_EQ(*lim.reserve(kHost, order, at(0ms), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve(kHost, order, at(1s), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve(kHost, {{kWeight, 5}}, at(2s), 1min), 0ms);  // not an order: unaffected
+    EXPECT_EQ(*lim.reserve(kHost, order, at(2s), 1min), 8s);  // third order waits for t=10s
+    EXPECT_EQ(lim.used(kHost, 1min, kWeight, at(2s)), 7);
+}
+
+TEST(RateRules, Http429BlocksUntilRetryAfter) {
+    net::RateLimiter lim;
+    auto e =
+        detail::note_http_response(lim, kHost, response(429, {{"retry-after", "30"}}), at(0ms));
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->code, ErrorCode::RateLimited);
+    EXPECT_NE(e->message.find("HTTP 429 from fapi.binance.com"), std::string::npos) << e->message;
+    auto r = lim.reserve(kHost, {{kWeight, 1}}, at(10s), 1min);
+    ASSERT_TRUE(r.ok());
+    EXPECT_EQ(*r, 20s);
+    EXPECT_EQ(*lim.reserve(kHost, {{kWeight, 1}}, at(30s), 1min), 0ms);
+}
+
+TEST(RateRules, Http418RefusesUntilBanEnds) {
+    net::RateLimiter lim;
+    auto e =
+        detail::note_http_response(lim, kHost, response(418, {{"retry-after", "120"}}), at(0ms));
+    ASSERT_TRUE(e.has_value());
+    EXPECT_EQ(e->code, ErrorCode::IpBanned);
+    auto r = lim.reserve(kHost, {{kWeight, 1}}, at(10s), 10min);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.error().code, ErrorCode::IpBanned);
+    EXPECT_NE(r.error().message.find("IP banned by Binance"), std::string::npos);
+    EXPECT_EQ(*lim.reserve(kHost, {{kWeight, 1}}, at(120s), 1min), 0ms);
+}
+
+TEST(WsApiRules, RequestMessage) {
+    EXPECT_EQ(detail::ws_api_message(1, "order.place", R"({"symbol":"BTCUSDT"})"),
+              R"({"id":1,"method":"order.place","params":{"symbol":"BTCUSDT"}})");
+    EXPECT_EQ(detail::ws_api_message(2, "ticker.price", ""), R"({"id":2,"method":"ticker.price"})");
+}
+
+TEST(WsApiRules, ResponseId) {
+    EXPECT_EQ(detail::ws_api_id(Padded(R"({"id":7,"status":200,"result":{}})").view()), 7u);
+    EXPECT_EQ(detail::ws_api_id(Padded(R"({"status":200,"result":{},"id":8})").view()), 8u);
+    // Not answers to our numbered requests: events, the "uds" subscribe answer, garbage.
+    EXPECT_FALSE(detail::ws_api_id(Padded(R"({"event":{"e":"executionReport"}})").view()));
+    EXPECT_FALSE(detail::ws_api_id(Padded(R"({"id":"uds","status":200})").view()));
+    EXPECT_FALSE(detail::ws_api_id(Padded("not json").view()));
+}
+
+TEST(WsApiRules, ResponseStatusAndRateLimits) {
+    net::RateLimiter lim(1.0);
+    lim.set_limits(kHost, {{1min, 2400, kWeight}, {10s, 300, kOrders}});
+    auto ok = detail::note_ws_api_response(
+        lim, kHost,
+        R"({"id":1,"status":200,"result":{"who":"b"},"rateLimits":[)"
+        R"({"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE","intervalNum":1,"limit":2400,"count":77},)"
+        R"({"rateLimitType":"ORDERS","interval":"SECOND","intervalNum":10,"limit":300,"count":3},)"
+        R"({"rateLimitType":"ORDERS","interval":"MINUTE","intervalNum":1,"limit":1200,"count":-1}]})",
+        at(1s));
+    ASSERT_TRUE(ok.ok()) << ok.error().message;
+    EXPECT_EQ(*ok, 200);
+    EXPECT_EQ(lim.used(kHost, 1min, kWeight, at(1s)), 77);
+    EXPECT_EQ(lim.used(kHost, 10s, kOrders, at(1s)), 3);
+
+    // An error status is still a response: the caller reads the error object.
+    auto bad = detail::note_ws_api_response(
+        lim, kHost, R"({"id":2,"status":400,"error":{"code":-1121,"msg":"bad"}})", at(1s));
+    ASSERT_TRUE(bad.ok());
+    EXPECT_EQ(*bad, 400);
+}
+
+TEST(WsApiRules, Status429IsRateLimitedAndBlocksTheLimiter) {
+    net::RateLimiter lim;
+    const auto now = at(0ms);
+    const auto retry_at =
+        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count() +
+        30'000;
+    auto r = detail::note_ws_api_response(
+        lim, kHost,
+        R"({"id":1,"status":429,"error":{"code":-1003,"msg":"Too many requests","data":{"retryAfter":)" +
+            std::to_string(retry_at) + "}}}",
+        now);
+    ASSERT_FALSE(r.ok());
+    EXPECT_EQ(r.error().code, ErrorCode::RateLimited);
+    auto wait = lim.reserve(kHost, {{kWeight, 1}}, at(1s), 1h);
+    ASSERT_TRUE(wait.ok());
+    EXPECT_EQ(*wait, 29s);
+
+    auto banned = detail::note_ws_api_response(
+        lim, kHost, R"({"id":2,"status":418,"error":{"code":-1003,"msg":"banned"}})", now);
+    ASSERT_FALSE(banned.ok());
+    EXPECT_EQ(banned.error().code, ErrorCode::IpBanned);
+    EXPECT_EQ(lim.reserve(kHost, {{kWeight, 1}}, at(1s), 1h).error().code, ErrorCode::IpBanned);
+}
+
+TEST(StreamRules, SubscribeMessages) {
+    const auto p = detail::stream_protocol(Market::Futures);
+    EXPECT_EQ(p.encode(true, {"btcusdt@aggTrade"}, 1),
+              R"({"method":"SUBSCRIBE","params":["btcusdt@aggTrade"],"id":1})");
+    EXPECT_EQ(p.encode(true, {"a@trade", "b@trade"}, 3),
+              R"({"method":"SUBSCRIBE","params":["a@trade","b@trade"],"id":3})");
+    EXPECT_EQ(p.encode(false, {"btcusdt@aggTrade"}, 2),
+              R"({"method":"UNSUBSCRIBE","params":["btcusdt@aggTrade"],"id":2})");
+    EXPECT_TRUE(p.expects_acks);
+    EXPECT_EQ(p.max_topics, 200u);
+    EXPECT_EQ(detail::stream_protocol(Market::Spot).max_topics, 1024u);
+}
+
+TEST(StreamRules, StreamNames) {
+    const auto p = detail::stream_protocol(Market::Spot);
+    EXPECT_TRUE(p.valid_topic("btcusdt@kline_1m"));
+    EXPECT_TRUE(p.valid_topic("!bookTicker"));
+    EXPECT_TRUE(p.valid_topic("btcusdt@depth@100ms"));
+    EXPECT_FALSE(p.valid_topic("bad name"));
+    EXPECT_FALSE(p.valid_topic(R"(a","b)"));  // nothing that would need escaping in JSON
+    EXPECT_FALSE(p.valid_topic(""));
+}
+
+TEST(StreamRules, IncomingMessages) {
+    const auto p = detail::stream_protocol(Market::Futures);
+    net::WsAck ack;
+    EXPECT_EQ(p.classify(Padded(R"({"stream":"btcusdt@aggTrade","data":{"p":"1.5"}})").view(), ack),
+              net::WsMessageKind::Data);
+    EXPECT_EQ(p.classify(Padded(R"({"e":"hello"})").view(), ack), net::WsMessageKind::Data);
+
+    ack = {};
+    EXPECT_EQ(p.classify(Padded(R"({"result":null,"id":5})").view(), ack), net::WsMessageKind::Ack);
+    EXPECT_EQ(ack.id, 5u);
+    EXPECT_TRUE(ack.result.ok());
+
+    ack = {};
+    EXPECT_EQ(
+        p.classify(
+            Padded(R"({"error":{"code":2,"msg":"Invalid request: unknown stream"},"id":6})").view(),
+            ack),
+        net::WsMessageKind::Ack);
+    EXPECT_EQ(ack.id, 6u);
+    ASSERT_FALSE(ack.result.ok());
+    EXPECT_EQ(ack.result.error().code, ErrorCode::Exchange);
+    EXPECT_EQ(ack.result.error().exchange_code, 2);
+    EXPECT_EQ(ack.result.error().message, "Invalid request: unknown stream");
+
+    // An answer we cannot match to a request is dropped, not passed on as data.
+    ack = {};
+    EXPECT_EQ(p.classify(Padded(R"({"id":"x","result":null})").view(), ack),
+              net::WsMessageKind::Ignore);
 }
 
 TEST(Parse, RestKlines) {

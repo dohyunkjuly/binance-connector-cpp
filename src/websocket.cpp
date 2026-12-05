@@ -1,10 +1,9 @@
 #include "websocket.hpp"
 
-#include <binance/version.hpp>
-
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
+#include <boost/asio/dispatch.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/post.hpp>
 #include <boost/asio/ssl.hpp>
@@ -14,14 +13,11 @@
 #include <boost/beast/websocket.hpp>
 #include <boost/beast/websocket/ssl.hpp>
 
-#include <simdjson.h>
-
 #include <algorithm>
 #include <deque>
 #include <random>
-#include <tuple>
 
-namespace binance::detail {
+namespace net {
 
 namespace beast = boost::beast;
 namespace websocket = boost::beast::websocket;
@@ -31,6 +27,7 @@ using namespace std::chrono_literals;
 namespace {
 
 constexpr auto kAwait = asio::as_tuple(asio::use_awaitable);
+constexpr std::size_t kMaxMessageBytes = 64 * 1024 * 1024;
 
 using WsSocket = websocket::stream<beast::ssl_stream<beast::tcp_stream>>;
 
@@ -51,39 +48,21 @@ std::string describe_close(const boost::system::error_code& ec, const WsSocket& 
     return ec.message();
 }
 
-std::string_view first_key(std::string_view m) {
-    std::size_t i = 0;
-    auto skip_ws = [&] {
-        while (i < m.size() && (m[i] == ' ' || m[i] == '\n' || m[i] == '\r' || m[i] == '\t')) ++i;
-    };
-    skip_ws();
-    if (i >= m.size() || m[i] != '{') return {};
-    ++i;
-    skip_ws();
-    if (i >= m.size() || m[i] != '"') return {};
-    ++i;
-    const auto end = m.find('"', i);
-    if (end == std::string_view::npos) return {};
-    return m.substr(i, end - i);
-}
-
-bool valid_stream_name(std::string_view s) {
-    if (s.empty() || s.size() > 128) return false;
-    return std::all_of(s.begin(), s.end(), [](char c) {
-        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-               c == '@' || c == '_' || c == '.' || c == '-' || c == '!';
-    });
-}
-
 std::chrono::milliseconds jittered(std::chrono::milliseconds d) {
     thread_local std::minstd_rand rng{std::random_device{}()};
     std::uniform_int_distribution<std::int64_t> dist(d.count() / 2, d.count());
     return std::chrono::milliseconds{dist(rng)};
 }
 
-simdjson::ondemand::parser& json_parser() {
-    thread_local simdjson::ondemand::parser parser;
-    return parser;
+/// Pause between two outgoing messages.
+std::chrono::milliseconds spacing_of(const WsOptions& opt) {
+    return opt.max_messages_per_second > 0
+               ? std::chrono::milliseconds{1000 / opt.max_messages_per_second}
+               : 0ms;
+}
+
+bool contains(const std::vector<std::string>& v, const std::string& s) {
+    return std::find(v.begin(), v.end(), s) != v.end();
 }
 
 asio::awaitable<Result<void>> open_ws(WsSocket& ws, const WsEndpoint& ep, const WsOptions& opt,
@@ -119,10 +98,13 @@ asio::awaitable<Result<void>> open_ws(WsSocket& ws, const WsEndpoint& ep, const 
     to.idle_timeout = opt.idle_timeout;
     to.keep_alive_pings = true;
     ws.set_option(to);
-    ws.set_option(websocket::stream_base::decorator([](websocket::request_type& req) {
-        req.set(beast::http::field::user_agent, "binance-connector-cpp/" + std::string(version()));
-    }));
-    ws.read_message_max(64 * 1024 * 1024);
+    if (!opt.user_agent.empty()) {
+        ws.set_option(websocket::stream_base::decorator(
+            [agent = opt.user_agent](websocket::request_type& req) {
+                req.set(beast::http::field::user_agent, agent);
+            }));
+    }
+    ws.read_message_max(kMaxMessageBytes);
 
     const std::string host_header = ep.port == "443" ? ep.host : ep.host + ":" + ep.port;
     auto [wec] = co_await ws.async_handshake(host_header, ep.target, kAwait);
@@ -135,12 +117,14 @@ asio::awaitable<Result<void>> open_ws(WsSocket& ws, const WsEndpoint& ep, const 
 }  // namespace
 
 struct WsLink {
-    WsLink(asio::any_io_executor ex, ssl::context& tls) : ws(ex, tls), wake(ex), lifetime(ex) {}
+    WsLink(asio::any_io_executor ex, ssl::context& tls)
+        : ws(ex, tls), wake(ex), lifetime(ex), heartbeat(ex) {}
 
     WsSocket ws;
     beast::flat_buffer buffer;
     asio::steady_timer wake;      ///< cancelled to wake the writer
     asio::steady_timer lifetime;  ///< max_lifetime watchdog
+    asio::steady_timer heartbeat;
     std::deque<std::string> outbox;
     std::chrono::steady_clock::time_point opened_at;
     bool open = false;     ///< handshake complete
@@ -178,6 +162,7 @@ struct WsLink {
         dead = true;
         wake.cancel();
         lifetime.cancel();
+        heartbeat.cancel();
     }
 };
 
@@ -217,18 +202,46 @@ asio::awaitable<void> link_lifetime(std::shared_ptr<WsLink> link, std::chrono::m
     if (!ec && !link->dead) link->close(true);
 }
 
-}  // namespace
-
-std::shared_ptr<WsStream> WsStream::create(asio::any_io_executor ex, ssl::context& tls,
-                                           WsEndpoint endpoint, WsOptions options,
-                                           MessageHandler on_message, WsStateHandler on_state) {
-    return std::shared_ptr<WsStream>(new WsStream(std::move(ex), tls, std::move(endpoint),
-                                                  std::move(options), std::move(on_message),
-                                                  std::move(on_state)));
+asio::awaitable<void> link_heartbeat(std::shared_ptr<WsLink> link, std::string text,
+                                     std::chrono::milliseconds interval) {
+    for (;;) {
+        link->heartbeat.expires_after(interval);
+        auto [ec] = co_await link->heartbeat.async_wait(kAwait);
+        if (ec || link->dead || link->closing) co_return;
+        link->send(text);
+    }
 }
 
-WsStream::WsStream(asio::any_io_executor ex, ssl::context& tls, WsEndpoint endpoint,
-                   WsOptions options, MessageHandler on_message, WsStateHandler on_state)
+/// The background work of an open link. The lifetime watchdog is separate: who owns the link
+/// decides what happens when it is old.
+void start_link(const asio::strand<asio::any_io_executor>& strand, std::shared_ptr<WsLink> link,
+                const WsOptions& opt) {
+    link->open = true;
+    link->opened_at = std::chrono::steady_clock::now();
+    asio::co_spawn(strand, link_writer(link, spacing_of(opt)), asio::detached);
+    if (!opt.heartbeat_text.empty() && opt.heartbeat_interval.count() > 0) {
+        asio::co_spawn(strand, link_heartbeat(link, opt.heartbeat_text, opt.heartbeat_interval),
+                       asio::detached);
+    }
+}
+
+}  // namespace
+
+// ---------------------------------------------------------------------------------------------
+// WsConnection
+// ---------------------------------------------------------------------------------------------
+
+std::shared_ptr<WsConnection> WsConnection::create(asio::any_io_executor ex, ssl::context& tls,
+                                                   WsEndpoint endpoint, WsOptions options,
+                                                   MessageHandler on_message,
+                                                   WsStateHandler on_state) {
+    return std::shared_ptr<WsConnection>(new WsConnection(std::move(ex), tls, std::move(endpoint),
+                                                          std::move(options), std::move(on_message),
+                                                          std::move(on_state)));
+}
+
+WsConnection::WsConnection(asio::any_io_executor ex, ssl::context& tls, WsEndpoint endpoint,
+                           WsOptions options, MessageHandler on_message, WsStateHandler on_state)
     : strand_(asio::make_strand(ex)),
       tls_(tls),
       endpoint_(std::move(endpoint)),
@@ -237,7 +250,7 @@ WsStream::WsStream(asio::any_io_executor ex, ssl::context& tls, WsEndpoint endpo
       on_state_(std::move(on_state)),
       backoff_timer_(strand_) {}
 
-void WsStream::start() {
+void WsConnection::start() {
     asio::post(strand_, [self = shared_from_this()] {
         if (self->started_ || self->stopped_) return;
         self->started_ = true;
@@ -245,7 +258,7 @@ void WsStream::start() {
     });
 }
 
-void WsStream::stop() {
+void WsConnection::stop() {
     asio::post(strand_, [self = shared_from_this()] {
         if (self->stopped_) return;
         self->stopped_ = true;
@@ -253,115 +266,30 @@ void WsStream::stop() {
         if (self->link_) {
             self->link_->close(true);
         } else if (!self->started_) {
-            // run() never started: finish here.
-            for (auto& q : self->queued_) {
-                if (q.done) q.done(Error{ErrorCode::Cancelled, "stream stopped"});
-            }
-            self->queued_.clear();
-            self->set_state(WsState::Stopped, "stopped");
+            self->set_state(WsState::Stopped, "stopped");  // run() never started: finish here
         }
     });
 }
 
-void WsStream::subscribe(std::vector<std::string> streams, DoneHandler done) {
-    asio::post(strand_, [self = shared_from_this(), streams = std::move(streams),
-                         done = std::move(done)]() mutable {
-        auto fail = [&](Error e) {
-            if (done) done(std::move(e));
-        };
-        if (self->stopped_) return fail({ErrorCode::Cancelled, "stream stopped"});
-
-        std::vector<std::string> fresh;
-        for (auto& s : streams) {
-            if (!valid_stream_name(s)) {
-                return fail({ErrorCode::InvalidArgument, "invalid stream name '" + s + "'"});
-            }
-            if (!self->streams_.contains(s) &&
-                std::find(fresh.begin(), fresh.end(), s) == fresh.end()) {
-                fresh.push_back(std::move(s));
-            }
-        }
-        if (self->streams_.size() + fresh.size() > self->options_.max_streams) {
-            return fail(
-                {ErrorCode::InvalidArgument, "too many streams on one connection (max " +
-                                                 std::to_string(self->options_.max_streams) + ")"});
-        }
-
-        if (fresh.empty()) {
-            // Already wanted. Done now if confirmed, otherwise when the pending ack arrives.
-            for (auto& [id, p] : self->pending_acks_) {
-                if (p.subscribe && !p.initial) {
-                    for (auto& name : streams) {
-                        if (std::find(p.streams.begin(), p.streams.end(), name) !=
-                            p.streams.end()) {
-                            auto prev = std::move(p.done);
-                            p.done = [prev = std::move(prev),
-                                      done = std::move(done)](Result<void> r) {
-                                if (prev) prev(r);
-                                if (done) done(std::move(r));
-                            };
-                            return;
-                        }
-                    }
-                }
-            }
-            if (done) done(Result<void>{});
-            return;
-        }
-
-        self->streams_.insert(fresh.begin(), fresh.end());
-        self->stream_count_ = self->streams_.size();
-        if (self->link_ && self->link_->open && !self->link_->closing) {
-            self->send_control(true, std::move(fresh), std::move(done), false);
-        } else {
-            self->queued_.push_back({std::move(fresh), std::move(done)});
-        }
-    });
-}
-
-void WsStream::unsubscribe(std::vector<std::string> streams, DoneHandler done) {
-    asio::post(strand_, [self = shared_from_this(), streams = std::move(streams),
-                         done = std::move(done)]() mutable {
-        std::vector<std::string> removed;
-        for (auto& s : streams) {
-            if (self->streams_.erase(s)) {
-                self->confirmed_.erase(s);
-                removed.push_back(std::move(s));
-            }
-        }
-        for (auto& q : self->queued_) {
-            std::erase_if(q.streams, [&](const std::string& s) {
-                return std::find(removed.begin(), removed.end(), s) != removed.end();
-            });
-        }
-        self->stream_count_ = self->streams_.size();
-
-        if (!removed.empty() && self->link_ && self->link_->open && !self->link_->closing) {
-            self->send_control(false, std::move(removed), std::move(done), false);
-        } else if (done) {
-            done(Result<void>{});
-        }
-    });
-}
-
-void WsStream::set_target(std::string target) {
+void WsConnection::set_target(std::string target) {
     asio::post(strand_, [self = shared_from_this(), target = std::move(target)]() mutable {
         self->endpoint_.target = std::move(target);
         self->close_current(true);
     });
 }
 
-void WsStream::reconnect() {
+void WsConnection::reconnect() {
     asio::post(strand_, [self = shared_from_this()] { self->close_current(true); });
 }
 
-void WsStream::send(std::string text) {
-    asio::post(strand_, [self = shared_from_this(), text = std::move(text)]() mutable {
+void WsConnection::send(std::string text) {
+    // dispatch: a send from one of our own callbacks is queued before the callback returns.
+    asio::dispatch(strand_, [self = shared_from_this(), text = std::move(text)]() mutable {
         if (self->link_ && self->state_ == WsState::Open) self->link_->send(std::move(text));
     });
 }
 
-void WsStream::close_current(bool planned) {
+void WsConnection::close_current(bool planned) {
     if (link_) {
         link_->close(planned);
     } else {
@@ -369,125 +297,14 @@ void WsStream::close_current(bool planned) {
     }
 }
 
-void WsStream::set_state(WsState s, const std::string& reason) {
-    if (s == state_ && s != WsState::Open) return;
+void WsConnection::set_state(WsState s, const std::string& reason) {
+    if (s == state_) return;
     state_ = s;
     if (on_state_) on_state_(s, reason);
 }
 
-void WsStream::send_control(bool subscribe, std::vector<std::string> streams, DoneHandler done,
-                            bool initial) {
-    const std::uint64_t id = next_id_++;
-    std::string msg =
-        subscribe ? R"({"method":"SUBSCRIBE","params":[)" : R"({"method":"UNSUBSCRIBE","params":[)";
-    for (std::size_t i = 0; i < streams.size(); ++i) {
-        if (i) msg += ',';
-        msg += '"';
-        msg += streams[i];  // validated: no characters needing escapes
-        msg += '"';
-    }
-    msg += R"(],"id":)" + std::to_string(id) + "}";
-    pending_acks_[id] = PendingAck{std::move(streams), subscribe, initial, std::move(done)};
-    link_->send(std::move(msg));
-}
-
-void WsStream::on_connected() {
-    // Restore what the server had confirmed before, in one message. Open once it is acked.
-    if (!confirmed_.empty()) {
-        send_control(true, {confirmed_.begin(), confirmed_.end()}, {}, true);
-    } else {
-        set_state(WsState::Open, "");
-    }
-    // New subscriptions made while disconnected go separately, so a bad name cannot spoil the
-    // restore of the confirmed ones.
-    auto queued = std::move(queued_);
-    queued_.clear();
-    for (auto& q : queued) {
-        if (q.streams.empty()) {
-            if (q.done) q.done(Result<void>{});
-        } else {
-            send_control(true, std::move(q.streams), std::move(q.done), false);
-        }
-    }
-}
-
-void WsStream::on_disconnected() {
-    // Unanswered requests: subscribes are retried on the next connection, unsubscribes are
-    // already effective (the next connection does not resubscribe them).
-    for (auto& [id, p] : pending_acks_) {
-        if (p.initial) continue;
-        if (p.subscribe) {
-            std::erase_if(p.streams, [&](const std::string& s) { return !streams_.contains(s); });
-            queued_.push_back({std::move(p.streams), std::move(p.done)});
-        } else if (p.done) {
-            p.done(Result<void>{});
-        }
-    }
-    pending_acks_.clear();
-}
-
-void WsStream::handle_ack(std::uint64_t id, Result<void> result) {
-    auto it = pending_acks_.find(id);
-    if (it == pending_acks_.end()) return;
-    PendingAck p = std::move(it->second);
-    pending_acks_.erase(it);
-
-    if (p.subscribe) {
-        if (result) {
-            for (auto& s : p.streams) {
-                if (streams_.contains(s)) confirmed_.insert(s);
-            }
-        } else if (!p.initial) {
-            // Rejected: forget these so they are not retried on every reconnect.
-            for (auto& s : p.streams) {
-                if (!confirmed_.contains(s)) streams_.erase(s);
-            }
-            stream_count_ = streams_.size();
-        }
-    }
-    if (p.initial) {
-        set_state(WsState::Open,
-                  result ? "" : "restoring subscriptions failed: " + result.error().message);
-    }
-    if (p.done) p.done(std::move(result));
-}
-
-void WsStream::handle_message(std::string_view msg, std::size_t capacity) {
-    const auto key = first_key(msg);
-    if (options_.raw || (key != "result" && key != "id" && key != "error")) {
-        if (on_message_) {
-            try {
-                on_message_(msg);
-            } catch (...) {
-                // A throwing handler must not kill the connection.
-            }
-        }
-        return;
-    }
-
-    // Control response: {"result":null,"id":1} or {"error":{"code":2,"msg":"..."},"id":1}
-    simdjson::ondemand::document doc;
-    if (json_parser().iterate(msg.data(), msg.size(), capacity).get(doc)) return;
-    std::uint64_t id = 0;
-    if (doc["id"].get_uint64().get(id)) return;
-    simdjson::ondemand::object err;
-    if (!doc["error"].get_object().get(err)) {
-        std::int64_t code = 0;
-        std::string_view text;
-        std::ignore = err["code"].get_int64().get(code);
-        std::ignore = err["msg"].get_string().get(text);
-        handle_ack(id, Error{ErrorCode::Exchange, std::string(text), static_cast<int>(code)});
-    } else {
-        handle_ack(id, Result<void>{});
-    }
-}
-
-asio::awaitable<void> WsStream::run(std::shared_ptr<WsStream> self) {
+asio::awaitable<void> WsConnection::run(std::shared_ptr<WsConnection> self) {
     auto backoff = self->options_.backoff_initial;
-    const auto spacing =
-        self->options_.max_messages_per_second > 0
-            ? std::chrono::milliseconds{1000 / self->options_.max_messages_per_second}
-            : 0ms;
 
     while (!self->stopped_) {
         auto link = std::make_shared<WsLink>(self->strand_, self->tls_);
@@ -499,12 +316,12 @@ asio::awaitable<void> WsStream::run(std::shared_ptr<WsStream> self) {
         bool planned = link->planned;
         if (opened) {
             ++self->connections_opened_;
-            link->open = true;
-            link->opened_at = std::chrono::steady_clock::now();
-            asio::co_spawn(self->strand_, link_writer(link, spacing), asio::detached);
-            asio::co_spawn(self->strand_, link_lifetime(link, self->options_.max_lifetime),
-                           asio::detached);
-            self->on_connected();
+            start_link(self->strand_, link, self->options_);
+            if (self->options_.max_lifetime.count() > 0) {
+                asio::co_spawn(self->strand_, link_lifetime(link, self->options_.max_lifetime),
+                               asio::detached);
+            }
+            self->set_state(WsState::Open, "");
 
             for (;;) {
                 auto [ec, n] = co_await link->ws.async_read(link->buffer, kAwait);
@@ -513,8 +330,13 @@ asio::awaitable<void> WsStream::run(std::shared_ptr<WsStream> self) {
                     break;
                 }
                 if (self->stopped_) break;
-                auto [msg, capacity] = link->message();
-                self->handle_message(msg, capacity);
+                if (self->on_message_) {
+                    try {
+                        self->on_message_(link->message().first);
+                    } catch (...) {
+                        // A throwing handler must not kill the connection.
+                    }
+                }
                 link->consume();
             }
             planned = link->planned;
@@ -529,7 +351,6 @@ asio::awaitable<void> WsStream::run(std::shared_ptr<WsStream> self) {
 
         link->finish();
         self->link_.reset();
-        self->on_disconnected();
         if (self->stopped_) break;
         self->set_state(WsState::Connecting, reason);
 
@@ -544,50 +365,330 @@ asio::awaitable<void> WsStream::run(std::shared_ptr<WsStream> self) {
         self->link_->finish();
         self->link_.reset();
     }
-    self->on_disconnected();
-    for (auto& q : self->queued_) {
-        if (q.done) q.done(Error{ErrorCode::Cancelled, "stream stopped"});
-    }
-    self->queued_.clear();
     self->set_state(WsState::Stopped, "stopped");
 }
 
-struct WsApi::Session : WsLink {
+// ---------------------------------------------------------------------------------------------
+// WsSubscriptions
+// ---------------------------------------------------------------------------------------------
+
+std::shared_ptr<WsSubscriptions> WsSubscriptions::create(asio::any_io_executor ex,
+                                                         ssl::context& tls, WsEndpoint endpoint,
+                                                         WsOptions options, WsProtocol protocol,
+                                                         MessageHandler on_message,
+                                                         WsStateHandler on_state) {
+    auto self = std::shared_ptr<WsSubscriptions>(
+        new WsSubscriptions(std::move(protocol), std::move(on_message), std::move(on_state)));
+    // weak: the connection must not keep its owner alive.
+    std::weak_ptr<WsSubscriptions> weak = self;
+    self->conn_ = WsConnection::create(
+        std::move(ex), tls, std::move(endpoint), std::move(options),
+        [weak](std::string_view msg) {
+            if (auto s = weak.lock()) s->on_conn_message(msg);
+        },
+        [weak](WsState st, const std::string& reason) {
+            if (auto s = weak.lock()) s->on_conn_state(st, reason);
+        });
+    return self;
+}
+
+WsSubscriptions::WsSubscriptions(WsProtocol protocol, MessageHandler on_message,
+                                 WsStateHandler on_state)
+    : protocol_(std::move(protocol)),
+      on_message_(std::move(on_message)),
+      on_state_(std::move(on_state)) {}
+
+WsSubscriptions::~WsSubscriptions() {
+    if (conn_) conn_->stop();
+}
+
+void WsSubscriptions::start() { conn_->start(); }
+
+void WsSubscriptions::stop() {
+    asio::post(conn_->executor(), [self = shared_from_this()] {
+        self->stopped_ = true;
+        self->conn_->stop();
+    });
+}
+
+void WsSubscriptions::reconnect() { conn_->reconnect(); }
+
+void WsSubscriptions::subscribe(std::vector<std::string> topics, DoneHandler done) {
+    asio::post(conn_->executor(), [self = shared_from_this(), topics = std::move(topics),
+                                   done = std::move(done)]() mutable {
+        auto fail = [&](Error e) {
+            if (done) done(std::move(e));
+        };
+        if (self->stopped_) return fail({ErrorCode::Cancelled, "stopped"});
+
+        const auto& proto = self->protocol_;
+        std::vector<std::string> fresh;
+        for (const auto& t : topics) {
+            if (proto.valid_topic && !proto.valid_topic(t)) {
+                return fail({ErrorCode::InvalidArgument, "invalid topic '" + t + "'"});
+            }
+            if (!self->wanted_.contains(t) && !contains(fresh, t)) fresh.push_back(t);
+        }
+        if (proto.max_topics > 0 && self->wanted_.size() + fresh.size() > proto.max_topics) {
+            return fail({ErrorCode::InvalidArgument, "too many topics on one connection (max " +
+                                                         std::to_string(proto.max_topics) + ")"});
+        }
+
+        if (fresh.empty()) {
+            // Already wanted. Done now if confirmed, otherwise when the pending answer arrives.
+            for (auto& r : self->in_flight_) {
+                if (!r->subscribe || r->initial) continue;
+                for (const auto& t : topics) {
+                    if (!contains(r->waiting, t)) continue;
+                    r->done = [prev = std::move(r->done),
+                               done = std::move(done)](Result<void> res) {
+                        if (prev) prev(res);
+                        if (done) done(std::move(res));
+                    };
+                    return;
+                }
+            }
+            if (done) done(Result<void>{});
+            return;
+        }
+
+        self->wanted_.insert(fresh.begin(), fresh.end());
+        self->topic_count_ = self->wanted_.size();
+        auto r = std::make_shared<Request>();
+        r->waiting = std::move(fresh);
+        r->subscribe = true;
+        r->done = std::move(done);
+        if (self->connected_) {
+            self->send_request(std::move(r));
+        } else {
+            self->queued_.push_back(std::move(r));
+        }
+    });
+}
+
+void WsSubscriptions::unsubscribe(std::vector<std::string> topics, DoneHandler done) {
+    asio::post(conn_->executor(), [self = shared_from_this(), topics = std::move(topics),
+                                   done = std::move(done)]() mutable {
+        std::vector<std::string> removed;
+        for (auto& t : topics) {
+            if (self->wanted_.erase(t)) {
+                self->confirmed_.erase(t);
+                removed.push_back(std::move(t));
+            }
+        }
+        for (auto& q : self->queued_) {
+            std::erase_if(q->waiting, [&](const std::string& t) { return contains(removed, t); });
+        }
+        self->topic_count_ = self->wanted_.size();
+
+        if (!removed.empty() && self->connected_) {
+            auto r = std::make_shared<Request>();
+            r->waiting = std::move(removed);
+            r->done = std::move(done);
+            self->send_request(std::move(r));
+        } else if (done) {
+            done(Result<void>{});
+        }
+    });
+}
+
+void WsSubscriptions::set_state(WsState s, const std::string& reason) {
+    if (s == state_) return;
+    state_ = s;
+    if (on_state_) on_state_(s, reason);
+}
+
+void WsSubscriptions::on_conn_state(WsState s, const std::string& reason) {
+    switch (s) {
+        case WsState::Open:
+            connected_ = true;
+            on_connected();
+            break;
+        case WsState::Connecting:
+            connected_ = false;
+            on_disconnected();
+            set_state(WsState::Connecting, reason);
+            break;
+        case WsState::Stopped: {
+            connected_ = false;
+            stopped_ = true;
+            on_disconnected();
+            auto queued = std::move(queued_);
+            queued_.clear();
+            for (auto& q : queued) {
+                if (q->done) q->done(Error{ErrorCode::Cancelled, "stopped"});
+            }
+            set_state(WsState::Stopped, reason);
+            break;
+        }
+    }
+}
+
+void WsSubscriptions::on_conn_message(std::string_view msg) {
+    WsMessageKind kind = WsMessageKind::Data;
+    WsAck ack;
+    if (protocol_.classify) kind = protocol_.classify(msg, ack);
+    switch (kind) {
+        case WsMessageKind::Data:
+            if (on_message_) on_message_(msg);
+            break;
+        case WsMessageKind::Ack: handle_ack(std::move(ack)); break;
+        case WsMessageKind::Ignore: break;
+    }
+}
+
+void WsSubscriptions::on_connected() {
+    // Restore what the server had confirmed before. Open once that is answered.
+    if (!confirmed_.empty()) {
+        auto r = std::make_shared<Request>();
+        r->waiting.assign(confirmed_.begin(), confirmed_.end());
+        r->subscribe = true;
+        r->initial = true;
+        send_request(std::move(r));
+    } else {
+        set_state(WsState::Open, "");
+    }
+    // New subscriptions made while disconnected go separately, so a bad topic cannot spoil the
+    // restore of the confirmed ones.
+    auto queued = std::move(queued_);
+    queued_.clear();
+    for (auto& q : queued) {
+        if (q->waiting.empty()) {
+            finish(q);
+        } else {
+            send_request(std::move(q));
+        }
+    }
+}
+
+void WsSubscriptions::on_disconnected() {
+    // Unanswered requests: subscribes are retried on the next connection, unsubscribes are
+    // already effective (the next connection does not resubscribe them).
+    auto in_flight = std::move(in_flight_);
+    in_flight_.clear();
+    sent_.clear();
+    for (auto& r : in_flight) {
+        if (r->initial) continue;
+        if (r->subscribe) {
+            std::erase_if(r->waiting, [&](const std::string& t) { return !wanted_.contains(t); });
+            queued_.push_back(std::move(r));
+        } else if (r->done) {
+            r->done(Result<void>{});
+        }
+    }
+}
+
+void WsSubscriptions::send_request(RequestPtr r) {
+    in_flight_.push_back(r);
+    const std::vector<std::string> topics = r->waiting;  // settle() edits r->waiting
+    const std::size_t per_message =
+        protocol_.max_topics_per_message > 0 ? protocol_.max_topics_per_message : topics.size();
+    for (std::size_t i = 0; i < topics.size(); i += per_message) {
+        const auto first = topics.begin() + static_cast<std::ptrdiff_t>(i);
+        const auto last =
+            topics.begin() + static_cast<std::ptrdiff_t>(std::min(i + per_message, topics.size()));
+        std::vector<std::string> part(first, last);
+        const std::uint64_t id = next_id_++;
+        conn_->send(protocol_.encode(r->subscribe, part, id));
+        if (protocol_.expects_acks) sent_.emplace(id, Sent{r, std::move(part)});
+    }
+    if (!protocol_.expects_acks) settle(r, topics, Result<void>{});
+}
+
+void WsSubscriptions::handle_ack(WsAck ack) {
+    if (ack.id) {
+        auto it = sent_.find(*ack.id);
+        if (it == sent_.end()) return;
+        Sent sent = std::move(it->second);
+        sent_.erase(it);
+        settle(sent.request, sent.topics, ack.result);
+        return;
+    }
+    if (ack.topics.empty()) {
+        if (in_flight_.empty()) return;
+        const RequestPtr r = in_flight_.front();
+        const std::vector<std::string> all = r->waiting;
+        settle(r, all, ack.result);
+        return;
+    }
+    for (const auto& t : ack.topics) {
+        auto it = std::find_if(in_flight_.begin(), in_flight_.end(),
+                               [&](const RequestPtr& r) { return contains(r->waiting, t); });
+        if (it == in_flight_.end()) continue;
+        const RequestPtr r = *it;  // settle() may remove it from in_flight_
+        settle(r, {t}, ack.result);
+    }
+}
+
+void WsSubscriptions::settle(const RequestPtr& r, const std::vector<std::string>& topics,
+                             const Result<void>& result) {
+    for (const auto& t : topics) {
+        auto it = std::find(r->waiting.begin(), r->waiting.end(), t);
+        if (it == r->waiting.end()) continue;
+        r->waiting.erase(it);
+        if (!r->subscribe) continue;
+        if (result) {
+            if (wanted_.contains(t)) confirmed_.insert(t);
+        } else if (!r->initial && !confirmed_.contains(t)) {
+            wanted_.erase(t);  // refused: forget it, so it is not retried on every reconnect
+        }
+    }
+    if (!result && !r->error) r->error = result.error();
+    if (!r->waiting.empty()) return;
+
+    topic_count_ = wanted_.size();
+    std::erase(in_flight_, r);
+    std::erase_if(sent_, [&](const auto& kv) { return kv.second.request == r; });
+    finish(r);
+}
+
+void WsSubscriptions::finish(const RequestPtr& r) {
+    if (r->initial) {
+        set_state(WsState::Open,
+                  r->error ? "restoring subscriptions failed: " + r->error->message : "");
+    }
+    if (auto done = std::move(r->done)) {
+        done(r->error ? Result<void>{*r->error} : Result<void>{});
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// WsRpc
+// ---------------------------------------------------------------------------------------------
+
+struct WsRpc::Session : WsLink {
     using WsLink::WsLink;
     bool draining = false;  ///< replaced by a newer session; close once pending is empty
     std::unordered_map<std::uint64_t, std::shared_ptr<Pending>> pending;
 };
 
-struct WsApi::Pending {
+struct WsRpc::Pending {
     explicit Pending(asio::any_io_executor ex) : timer(ex) {}
     asio::steady_timer timer;  ///< expires = timeout; cancelled = result is set
-    std::optional<Result<WsApiResponse>> result;
+    std::optional<Result<std::string>> result;
 };
 
-std::shared_ptr<WsApi> WsApi::create(asio::any_io_executor ex, ssl::context& tls,
-                                     WsEndpoint endpoint, WsOptions options, RateLimiter& limiter,
-                                     std::string limit_key,
-                                     std::chrono::milliseconds request_timeout,
+std::shared_ptr<WsRpc> WsRpc::create(asio::any_io_executor ex, ssl::context& tls,
+                                     WsEndpoint endpoint, WsOptions options,
+                                     std::chrono::milliseconds request_timeout, IdReader read_id,
                                      WsStateHandler on_state) {
-    return std::shared_ptr<WsApi>(new WsApi(std::move(ex), tls, std::move(endpoint),
-                                            std::move(options), limiter, std::move(limit_key),
-                                            request_timeout, std::move(on_state)));
+    return std::shared_ptr<WsRpc>(new WsRpc(std::move(ex), tls, std::move(endpoint),
+                                            std::move(options), request_timeout, std::move(read_id),
+                                            std::move(on_state)));
 }
 
-WsApi::WsApi(asio::any_io_executor ex, ssl::context& tls, WsEndpoint endpoint, WsOptions options,
-             RateLimiter& limiter, std::string limit_key, std::chrono::milliseconds request_timeout,
-             WsStateHandler on_state)
+WsRpc::WsRpc(asio::any_io_executor ex, ssl::context& tls, WsEndpoint endpoint, WsOptions options,
+             std::chrono::milliseconds request_timeout, IdReader read_id, WsStateHandler on_state)
     : strand_(asio::make_strand(ex)),
       tls_(tls),
       endpoint_(std::move(endpoint)),
       options_(std::move(options)),
-      limiter_(limiter),
-      limit_key_(std::move(limit_key)),
       request_timeout_(request_timeout),
+      read_id_(std::move(read_id)),
       on_state_(std::move(on_state)),
       maintain_timer_(strand_) {}
 
-void WsApi::start() {
+void WsRpc::start() {
     asio::post(strand_, [self = shared_from_this()] {
         if (self->started_ || self->stopped_) return;
         self->started_ = true;
@@ -595,7 +696,7 @@ void WsApi::start() {
     });
 }
 
-void WsApi::stop() {
+void WsRpc::stop() {
     asio::post(strand_, [self = shared_from_this()] {
         if (self->stopped_) return;
         self->stopped_ = true;
@@ -607,64 +708,49 @@ void WsApi::stop() {
     });
 }
 
-void WsApi::set_state(WsState st, const std::string& reason) {
+void WsRpc::set_state(WsState st, const std::string& reason) {
     if (st == state_) return;
     state_ = st;
     if (on_state_) on_state_(st, reason);
 }
 
-void WsApi::request(WsApiCall call, Callback cb) {
-    asio::co_spawn(strand_, run_with_callback(shared_from_this(), std::move(call), std::move(cb)),
+void WsRpc::request(Encoder build, Callback cb) {
+    asio::co_spawn(strand_, run_with_callback(shared_from_this(), std::move(build), std::move(cb)),
                    asio::detached);
 }
 
-asio::awaitable<void> WsApi::run_with_callback(std::shared_ptr<WsApi> self, WsApiCall call,
+asio::awaitable<void> WsRpc::run_with_callback(std::shared_ptr<WsRpc> self, Encoder build,
                                                Callback cb) {
-    auto r = co_await guarded(self, std::move(call));
+    auto r = co_await guarded(self, std::move(build));
     if (cb) cb(std::move(*r));
 }
 
-asio::awaitable<std::optional<Result<WsApiResponse>>> WsApi::guarded(std::shared_ptr<WsApi> self,
-                                                                     WsApiCall call) {
+asio::awaitable<std::optional<Result<std::string>>> WsRpc::guarded(std::shared_ptr<WsRpc> self,
+                                                                   Encoder build) {
     try {
-        co_return co_await do_request(std::move(self), std::move(call));
+        co_return co_await do_request(std::move(self), std::move(build));
     } catch (const std::exception& e) {
-        co_return Result<WsApiResponse>{Error{ErrorCode::Internal, e.what()}};
+        co_return Result<std::string>{Error{ErrorCode::Internal, e.what()}};
     }
 }
 
-asio::awaitable<Result<WsApiResponse>> WsApi::co_request(WsApiCall call) {
+asio::awaitable<Result<std::string>> WsRpc::co_request(Encoder build) {
     // Runs on our strand, resumes the caller on its executor. optional<>: co_spawn needs a
     // default-constructible result type.
-    auto r = co_await asio::co_spawn(strand_, guarded(shared_from_this(), std::move(call)),
+    auto r = co_await asio::co_spawn(strand_, guarded(shared_from_this(), std::move(build)),
                                      asio::use_awaitable);
     co_return std::move(*r);
 }
 
-asio::awaitable<Result<WsApiResponse>> WsApi::do_request(std::shared_ptr<WsApi> self,
-                                                         WsApiCall call) {
-    auto not_connected = [&]() -> Result<WsApiResponse> {
-        if (self->stopped_) return Error{ErrorCode::Cancelled, "WebSocket API stopped"};
-        return Error{ErrorCode::Network, "WebSocket API not connected"};
-    };
-    if (!self->current_) co_return not_connected();
-
-    for (;;) {
-        auto wait =
-            self->limiter_.reserve(self->limit_key_, call.weight, call.is_order,
-                                   std::chrono::system_clock::now(), self->request_timeout_);
-        if (!wait) co_return wait.error();
-        if (wait->count() == 0) break;
-        asio::steady_timer timer(self->strand_, *wait);
-        co_await timer.async_wait(kAwait);
-        if (!self->current_) co_return not_connected();
+asio::awaitable<Result<std::string>> WsRpc::do_request(std::shared_ptr<WsRpc> self, Encoder build) {
+    if (!self->current_) {
+        if (self->stopped_) co_return Error{ErrorCode::Cancelled, "stopped"};
+        co_return Error{ErrorCode::Network, "WebSocket not connected"};
     }
 
     auto s = self->current_;
     const std::uint64_t id = self->next_id_++;
-    std::string msg = R"({"id":)" + std::to_string(id) + R"(,"method":")" + call.method + '"';
-    if (!call.params_json.empty()) msg += R"(,"params":)" + call.params_json;
-    msg += '}';
+    std::string msg = build(id);
 
     auto pending = std::make_shared<Pending>(self->strand_);
     pending->timer.expires_after(self->request_timeout_);
@@ -676,81 +762,34 @@ asio::awaitable<Result<WsApiResponse>> WsApi::do_request(std::shared_ptr<WsApi> 
 
     s->pending.erase(id);
     self->close_if_drained(*s);
-    co_return Error{ErrorCode::Timeout, "no response to " + call.method + " within " +
+    co_return Error{ErrorCode::Timeout, "no response within " +
                                             std::to_string(self->request_timeout_.count()) +
                                             " ms; outcome unknown"};
 }
 
-void WsApi::close_if_drained(Session& s) {
+void WsRpc::close_if_drained(Session& s) {
     if (s.draining && s.pending.empty()) s.close(true);
 }
 
-void WsApi::handle_message(Session& s, std::string_view msg, std::size_t capacity) {
-    // {"id":1,"status":200,"result":{...},"rateLimits":[{"rateLimitType":"REQUEST_WEIGHT",
-    //  "interval":"MINUTE","intervalNum":1,"limit":2400,"count":5}]}
-    simdjson::ondemand::document doc;
-    if (json_parser().iterate(msg.data(), msg.size(), capacity).get(doc)) return;
-    std::uint64_t id = 0;
-    if (doc["id"].get_uint64().get(id)) return;
-    auto it = s.pending.find(id);
+void WsRpc::handle_message(Session& s, std::string_view msg) {
+    std::optional<std::uint64_t> id;
+    try {
+        if (read_id_) id = read_id_(msg);
+    } catch (...) {
+        // A throwing reader must not kill the connection.
+    }
+    if (!id) return;
+    auto it = s.pending.find(*id);
     if (it == s.pending.end()) return;  // answer to a request that already timed out
-    std::int64_t status = 0;
-    std::ignore = doc["status"].get_int64().get(status);
-
-    // Feed rate-limit usage back to the limiter in the X-MBX header format it understands.
-    std::vector<std::pair<std::string, std::string>> headers;
-    simdjson::ondemand::array limits;
-    if (!doc["rateLimits"].get_array().get(limits)) {
-        for (auto item : limits) {
-            simdjson::ondemand::object o;
-            if (item.get_object().get(o)) continue;
-            std::string_view type, interval;
-            std::int64_t num = 0, count = 0;
-            if (o["rateLimitType"].get_string().get(type) ||
-                o["interval"].get_string().get(interval) || o["intervalNum"].get_int64().get(num) ||
-                o["count"].get_int64().get(count)) {
-                continue;
-            }
-            if (count < 0) continue;  // futures order calls report weight as limit/count -1
-            const char unit = interval == "SECOND"   ? 's'
-                              : interval == "MINUTE" ? 'm'
-                              : interval == "HOUR"   ? 'h'
-                              : interval == "DAY"    ? 'd'
-                                                     : '\0';
-            if (!unit) continue;
-            std::string name = type == "ORDERS" ? "x-mbx-order-count-" : "x-mbx-used-weight-";
-            if (type != "ORDERS" && type != "REQUEST_WEIGHT") continue;
-            headers.emplace_back(name + std::to_string(num) + unit, std::to_string(count));
-        }
-    }
-    if (status == 429 || status == 418) {
-        // error.data.retryAfter is an epoch-ms timestamp.
-        std::uint64_t retry_at = 0;
-        if (!doc.find_field_unordered("error")["data"]["retryAfter"].get_uint64().get(retry_at)) {
-            const auto now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                    std::chrono::system_clock::now().time_since_epoch())
-                                    .count();
-            const auto secs = (static_cast<std::int64_t>(retry_at) - now_ms + 999) / 1000;
-            headers.emplace_back("retry-after", std::to_string(std::max<std::int64_t>(1, secs)));
-        }
-    }
-    limiter_.on_response(limit_key_, static_cast<unsigned>(status), headers,
-                         std::chrono::system_clock::now());
 
     auto pending = std::move(it->second);
     s.pending.erase(it);
-    if (status == 429) {
-        pending->result = Error{ErrorCode::RateLimited, "WebSocket API 429: " + std::string(msg)};
-    } else if (status == 418) {
-        pending->result = Error{ErrorCode::IpBanned, "WebSocket API 418: " + std::string(msg)};
-    } else {
-        pending->result = WsApiResponse{static_cast<int>(status), std::string(msg)};
-    }
+    pending->result = std::string(msg);
     pending->timer.cancel();
     close_if_drained(s);
 }
 
-asio::awaitable<void> WsApi::read_loop(std::shared_ptr<WsApi> self, std::shared_ptr<Session> s) {
+asio::awaitable<void> WsRpc::read_loop(std::shared_ptr<WsRpc> self, std::shared_ptr<Session> s) {
     std::string reason;
     for (;;) {
         auto [ec, n] = co_await s->ws.async_read(s->buffer, kAwait);
@@ -758,15 +797,14 @@ asio::awaitable<void> WsApi::read_loop(std::shared_ptr<WsApi> self, std::shared_
             reason = describe_close(ec, s->ws);
             break;
         }
-        auto [msg, capacity] = s->message();
-        self->handle_message(*s, msg, capacity);
+        self->handle_message(*s, s->message().first);
         s->consume();
     }
 
     s->finish();
     for (auto& [id, p] : s->pending) {
         p->result = self->stopped_
-                        ? Error{ErrorCode::Cancelled, "WebSocket API stopped"}
+                        ? Error{ErrorCode::Cancelled, "stopped"}
                         : Error{ErrorCode::Timeout, "connection lost before the response (" +
                                                         reason + "); outcome unknown"};
         p->timer.cancel();
@@ -782,10 +820,15 @@ asio::awaitable<void> WsApi::read_loop(std::shared_ptr<WsApi> self, std::shared_
     }
 }
 
-asio::awaitable<void> WsApi::maintain(std::shared_ptr<WsApi> self) {
+asio::awaitable<void> WsRpc::maintain(std::shared_ptr<WsRpc> self) {
     auto backoff = self->options_.backoff_initial;
+    /// 0 = until the timer is cancelled.
     auto wait = [&](std::chrono::milliseconds d) -> asio::awaitable<void> {
-        self->maintain_timer_.expires_after(d);
+        if (d.count() > 0) {
+            self->maintain_timer_.expires_after(d);
+        } else {
+            self->maintain_timer_.expires_at(asio::steady_timer::time_point::max());
+        }
         co_await self->maintain_timer_.async_wait(kAwait);
     };
 
@@ -805,9 +848,7 @@ asio::awaitable<void> WsApi::maintain(std::shared_ptr<WsApi> self) {
         }
 
         ++self->connections_opened_;
-        s->open = true;
-        s->opened_at = std::chrono::steady_clock::now();
-        asio::co_spawn(self->strand_, link_writer(s, 0ms), asio::detached);
+        start_link(self->strand_, s, self->options_);
         asio::co_spawn(self->strand_, read_loop(self, s), asio::detached);
         self->live_.push_back(s);
 
@@ -820,7 +861,8 @@ asio::awaitable<void> WsApi::maintain(std::shared_ptr<WsApi> self) {
         self->open_ = true;
         self->set_state(WsState::Open, "");
 
-        co_await wait(self->options_.max_lifetime);  // cancelled early if the session is lost
+        // Until max_lifetime is reached; cancelled early if the session is lost.
+        co_await wait(self->options_.max_lifetime);
         if (self->stopped_) break;
         if (self->current_ != s) {
             const bool healthy =
@@ -840,4 +882,4 @@ asio::awaitable<void> WsApi::maintain(std::shared_ptr<WsApi> self) {
     self->set_state(WsState::Stopped, "stopped");
 }
 
-}  // namespace binance::detail
+}  // namespace net

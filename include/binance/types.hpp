@@ -1,6 +1,7 @@
 #pragma once
 
 #include <binance/decimal.hpp>
+#include <binance/result.hpp>
 
 #include <cassert>
 #include <chrono>
@@ -32,81 +33,18 @@ inline constexpr std::int64_t to_epoch_ms(Timestamp t) noexcept {
 // Result / Error
 // =============================================================================================
 
-enum class ErrorCode {
-    Network,
-    Timeout,          ///< no response in time (outcome of the request is unknown)
-    Exchange,         ///< Binance returned an error; see Error::exchange_code
-    RateLimited,      ///< HTTP 429 or local throttle refused the request
-    IpBanned,         ///< HTTP 418
-    InvalidArgument,  ///< rejected locally before sending (tick size, step size, missing field...)
-    NotFound,
-    NotSubscribed,  ///< get_*() called without a matching watch_*()
-    Parse,
-    Cancelled,  ///< client shut down while the request was pending
-    Internal,
-};
-
-struct Error {
-    ErrorCode code = ErrorCode::Internal;
-    std::string message;
-    int exchange_code = 0;  ///< Binance error code (e.g. -2019) when code == Exchange
-};
-
-/// Value or Error. Never throws; check ok() before value().
-template <class T>
-class [[nodiscard]] Result {
-public:
-    Result(T value) : v_(std::in_place_index<0>, std::move(value)) {}
-    Result(Error error) : v_(std::in_place_index<1>, std::move(error)) {}
-
-    [[nodiscard]] bool ok() const noexcept { return v_.index() == 0; }
-    explicit operator bool() const noexcept { return ok(); }
-
-    T& value() & {
-        assert(ok());
-        return std::get<0>(v_);
-    }
-    const T& value() const& {
-        assert(ok());
-        return std::get<0>(v_);
-    }
-    T&& value() && {
-        assert(ok());
-        return std::get<0>(std::move(v_));
-    }
-
-    T* operator->() { return &value(); }
-    const T* operator->() const { return &value(); }
-    T& operator*() & { return value(); }
-    const T& operator*() const& { return value(); }
-
-    const Error& error() const {
-        assert(!ok());
-        return std::get<1>(v_);
-    }
-
-    T value_or(T fallback) const& { return ok() ? std::get<0>(v_) : std::move(fallback); }
-
-private:
-    std::variant<T, Error> v_;
-};
-
-template <>
-class [[nodiscard]] Result<void> {
-public:
-    Result() = default;
-    Result(Error error) : error_(std::move(error)) {}
-
-    [[nodiscard]] bool ok() const noexcept { return !error_.has_value(); }
-    explicit operator bool() const noexcept { return ok(); }
-    const Error& error() const {
-        assert(!ok());
-        return *error_;
-    }
-
-private:
-    std::optional<Error> error_;
-};
+// Shared with the transport layer; defined in binance/result.hpp (namespace net). What the codes
+// mean here:
+//   Timeout          no response in time (outcome of the request is unknown)
+//   Exchange         Binance returned an error; Error::exchange_code has its code (e.g. -2019)
+//   RateLimited      HTTP 429 or the local throttle refused the request
+//   IpBanned         HTTP 418
+//   InvalidArgument  rejected locally before sending (tick size, step size, missing field...)
+//   NotSubscribed    get_*() called without a matching watch_*()
+//   Cancelled        client shut down while the request was pending
+using net::Error;
+using net::ErrorCode;
+using net::Result;  ///< Value or Error. Never throws; check ok() before value().
 
 // =============================================================================================
 // Enums

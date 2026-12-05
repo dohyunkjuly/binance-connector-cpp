@@ -1,5 +1,4 @@
-#include <binance/client.hpp>
-#include <binance/version.hpp>
+#include <binance/binance.hpp>
 
 #include "http.hpp"
 #include "websocket.hpp"
@@ -56,13 +55,18 @@ std::int64_t now_ms() {
 
 Timestamp now_ts() { return from_epoch_ms(now_ms()); }
 
+/// What the RateLimiter counts: Binance limits request weight (REQUEST_WEIGHT) and the number
+/// of orders (ORDERS) separately.
+constexpr int kWeightBucket = 0;
+constexpr int kOrderBucket = 1;
+
 /// Set on library IO threads; blocking calls refuse to block there.
 thread_local bool t_in_io_thread = false;
 
 }  // namespace
 
 // =============================================================================================
-// 1. Signing
+// Signing
 // =============================================================================================
 
 namespace detail {
@@ -125,55 +129,7 @@ Result<std::string> ed25519_sign_base64(std::string_view pem, std::string_view d
 }  // namespace detail
 
 // =============================================================================================
-// 2. Endpoints
-// =============================================================================================
-
-namespace {
-
-struct Endpoints {
-    std::string rest_host;
-    std::string api_prefix;
-    std::string stream_host;
-    std::string ws_api_host;
-    std::string ws_api_target;
-};
-
-Endpoints endpoints(Market m, Environment env) {
-    const bool demo = env == Environment::Demo;
-    if (m == Market::Futures) {
-        return demo ? Endpoints{"demo-fapi.binance.com", "/fapi/v1", "demo-fstream.binance.com",
-                                "testnet.binancefuture.com", "/ws-fapi/v1"}
-                    : Endpoints{"fapi.binance.com", "/fapi/v1", "fstream.binance.com",
-                                "ws-fapi.binance.com", "/ws-fapi/v1"};
-    }
-    return demo ? Endpoints{"demo-api.binance.com", "/api/v3", "demo-stream.binance.com",
-                            "demo-ws-api.binance.com", "/ws-api/v3"}
-                : Endpoints{"api.binance.com", "/api/v3", "stream.binance.com",
-                            "ws-api.binance.com", "/ws-api/v3"};
-}
-
-/// Conservative defaults until exchangeInfo tells us the real ones.
-std::vector<detail::RateLimit> default_rate_limits(Market m) {
-    if (m == Market::Futures) return {{1min, 2400, false}, {10s, 300, true}, {1min, 1200, true}};
-    return {{1min, 6000, false}, {10s, 100, true}, {24h, 200000, true}};
-}
-
-/// Which URL path carries a stream. USD-M futures split streams by kind: book data on /public,
-/// everything else (klines, trades, mark price, tickers) on /market. The legacy /stream path
-/// accepts every subscription but only delivers the /public ones.
-std::string stream_target(Market m, std::string_view stream) {
-    if (m == Market::Spot) return "/stream";
-    if (stream.find("@bookTicker") != std::string_view::npos ||
-        stream.find("@depth") != std::string_view::npos || stream == "!bookTicker") {
-        return "/public/stream";
-    }
-    return "/market/stream";
-}
-
-}  // namespace
-
-// =============================================================================================
-// 3. JSON parsing
+// JSON parsing: market data
 // =============================================================================================
 
 namespace {
@@ -223,7 +179,7 @@ Error parse_error(std::string_view what) {
 }
 
 /// {"code":-1121,"msg":"Invalid symbol."} -> Error
-Error api_error(const detail::HttpResponse& r) {
+Error api_error(const net::HttpResponse& r) {
     simdjson::padded_string ps(r.body);
     ondemand::parser parser;
     ondemand::document doc;
@@ -389,7 +345,7 @@ auto parse_root_object(std::string_view json, std::string_view what,
 namespace detail {
 
 Result<std::vector<Instrument>> parse_exchange_info(Market market, std::string_view json,
-                                                    std::vector<RateLimit>* limits) {
+                                                    std::vector<net::RateLimit>* limits) {
     simdjson::padded_string ps(json);
     ondemand::parser parser;
     ondemand::document doc;
@@ -410,7 +366,8 @@ Result<std::vector<Instrument>> parse_exchange_info(Market market, std::string_v
                 }
                 auto iv = rate_interval(unit, num);
                 if (!iv || (type != "REQUEST_WEIGHT" && type != "ORDERS")) continue;
-                limits->push_back(RateLimit{*iv, static_cast<int>(limit), type == "ORDERS"});
+                limits->push_back(net::RateLimit{*iv, static_cast<int>(limit),
+                                                 type == "ORDERS" ? kOrderBucket : kWeightBucket});
             }
         }
     }
@@ -584,7 +541,7 @@ Result<Candle> parse_kline_event(std::string_view json) {
 }  // namespace detail
 
 // =============================================================================================
-// 3b. JSON parsing: futures account (user data stream events, REST snapshots)
+// JSON parsing: futures account (user data stream events, REST snapshots)
 // =============================================================================================
 
 namespace detail {
@@ -1049,7 +1006,7 @@ Result<detail::AccountSettings> parse_account_config(std::string_view json) {
 }  // namespace detail
 
 // =============================================================================================
-// 3b2. JSON parsing: spot account (user data stream events, REST snapshots)
+// JSON parsing: spot account (user data stream events, REST snapshots)
 // =============================================================================================
 
 namespace {
@@ -1228,7 +1185,7 @@ Result<Order> parse_spot_order(std::string_view json) {
 }  // namespace detail
 
 // =============================================================================================
-// 3c. JSON parsing: order book (depth streams, REST snapshot)
+// JSON parsing: order book (depth streams, REST snapshot)
 // =============================================================================================
 
 namespace detail {
@@ -1399,10 +1356,19 @@ Result<OrderBook> replay_depth(Market market, const DepthEvent& snapshot,
 }  // namespace detail
 
 // =============================================================================================
-// 4. Client::Impl
+// Client::Impl: state and declarations
 // =============================================================================================
 
 namespace {
+
+/// Where one market lives; see endpoints().
+struct Endpoints {
+    std::string rest_host;
+    std::string api_prefix;
+    std::string stream_host;
+    std::string ws_api_host;
+    std::string ws_api_target;
+};
 
 class SpdLogger final : public Logger {
 public:
@@ -1698,12 +1664,24 @@ using Params = std::vector<std::pair<std::string, std::string>>;
 
 struct TradeCall {
     std::string ws_method;  ///< "order.place", ...; empty = REST only
-    detail::http::verb verb = detail::http::verb::post;
+    net::http::verb verb = net::http::verb::post;
     std::string path;
     Params params;  ///< without apiKey / timestamp / signature
     int weight = 1;
     bool is_order = false;  ///< counts towards the order-rate limits
     Market market = Market::Futures;
+};
+
+struct WsApiCall {
+    std::string method;
+    std::string params_json;  ///< JSON object, signed if needed; empty = no params
+    int weight = 1;
+    bool is_order = false;
+};
+
+struct WsApiResponse {
+    int status = 0;    ///< HTTP-like status Binance puts in every response
+    std::string body;  ///< the whole response message
 };
 
 }  // namespace
@@ -1720,7 +1698,7 @@ struct Client::Impl {
         bool instruments_refreshing = false;
         struct Conn {
             std::string target;  ///< "/stream", or futures "/market/stream", "/public/stream"
-            std::shared_ptr<detail::WsStream> ws;
+            std::shared_ptr<net::WsSubscriptions> ws;
             std::size_t load = 0;
             bool open = false;
         };
@@ -1734,8 +1712,8 @@ struct Client::Impl {
     std::optional<asio::executor_work_guard<asio::io_context::executor_type>> work;
     std::vector<std::thread> threads;
     asio::ssl::context tls;
-    detail::RateLimiter limiter;
-    std::shared_ptr<detail::HttpClient> http;
+    net::RateLimiter limiter;
+    std::shared_ptr<net::HttpClient> http;
     detail::PkeyPtr ed25519_key;
     MarketState futures;
     MarketState spot;
@@ -1757,15 +1735,32 @@ struct Client::Impl {
         });
     }
 
+    /// Waits until the rate limits of `key` (a host) allow the request. An error = refused:
+    /// the wait would be longer than request_timeout, or Binance banned the IP.
+    asio::awaitable<std::optional<Error>> throttle(std::string key, int weight, bool is_order);
+    /// Every REST request goes through here: rate limits before, usage accounting after.
+    /// HTTP error statuses come back as responses, except 429 -> RateLimited, 418 -> IpBanned.
+    asio::awaitable<Result<net::HttpResponse>> send_http(net::HttpRequest req, int weight = 1,
+                                                         bool is_order = false);
+    /// Every WebSocket API request goes through here, like send_http. Errors:
+    ///   Network   - NOT sent (not connected). Safe to retry over REST.
+    ///   Timeout   - sent, but no answer (timed out or connection lost). Outcome unknown:
+    ///               query the order before retrying.
+    ///   RateLimited / IpBanned - refused before sending, or status 429 / 418 from Binance.
+    ///   Cancelled - shutting down.
+    /// Any other status Binance answers with (including 4xx) is returned as a response.
+    asio::awaitable<Result<WsApiResponse>> ws_api_request(std::shared_ptr<net::WsRpc> api,
+                                                          std::string limit_key, WsApiCall call);
+
     /// Public GET; non-200 answers become errors carrying Binance's code.
     asio::awaitable<Result<std::string>> get(MarketState& ms, std::string target, int weight);
 
     /// Pick a connection with room for one more stream (opening one if needed). Caller holds
     /// ms.mu; subscribe on the returned connection after releasing it.
-    std::shared_ptr<detail::WsStream> assign_conn(MarketState& ms, const std::string& stream,
-                                                  std::size_t& index);
+    std::shared_ptr<net::WsSubscriptions> assign_conn(MarketState& ms, const std::string& stream,
+                                                      std::size_t& index);
     void on_stream_message(MarketState& ms, std::string_view msg);
-    void on_stream_state(MarketState& ms, std::size_t conn, detail::WsState st,
+    void on_stream_state(MarketState& ms, std::size_t conn, net::WsState st,
                          const std::string& reason);
 
     /// ms.mu held: is w still the registered watch and gen its latest sync?
@@ -1833,19 +1828,19 @@ struct Client::Impl {
     asio::awaitable<Result<void>> sync_time();
     /// USER_DATA / TRADE request: adds recvWindow, timestamp, signature. Retries once on -1021
     /// (clock drift) after re-reading the server time.
-    asio::awaitable<Result<std::string>> signed_request(detail::http::verb method, std::string path,
+    asio::awaitable<Result<std::string>> signed_request(net::http::verb method, std::string path,
                                                         std::string params, int weight,
                                                         bool is_order = false,
                                                         Market market = Market::Futures);
     /// USER_STREAM request (listenKey): API key, no signature.
-    asio::awaitable<Result<std::string>> key_request(detail::http::verb method, std::string path);
+    asio::awaitable<Result<std::string>> key_request(net::http::verb method, std::string path);
 
     struct AccountState {
         Market market = Market::Futures;
         mutable std::mutex mu;  ///< everything below
         bool active = false;
         std::uint64_t gen = 0;  ///< bumped every time the stream starts or stops
-        std::shared_ptr<detail::WsStream> ws;
+        std::shared_ptr<net::WsConnection> ws;
         std::shared_ptr<asio::steady_timer> keepalive;  ///< futures: listenKey keep-alive
         std::string listen_key;
         bool open = false;    ///< stream connected (spot: and subscribed)
@@ -1910,7 +1905,7 @@ struct Client::Impl {
     void run_kick(AccountState& a, AccountKick kick, std::uint64_t gen);
     /// a.mu held: stop the stream; returns what to stop after releasing the lock.
     struct Stopped {
-        std::shared_ptr<detail::WsStream> ws;
+        std::shared_ptr<net::WsConnection> ws;
         std::vector<std::shared_ptr<asio::steady_timer>> timers;
     };
     Stopped stop_account_locked(AccountState& a);
@@ -1926,7 +1921,7 @@ struct Client::Impl {
     void on_user_message(AccountState& a, std::uint64_t gen, std::string_view msg);
     /// Spot: the answer to userDataStream.subscribe.signature.
     void on_spot_subscribed(AccountState& a, std::uint64_t gen, ondemand::document& doc);
-    void on_user_state(AccountState& a, std::uint64_t gen, detail::WsState st,
+    void on_user_state(AccountState& a, std::uint64_t gen, net::WsState st,
                        const std::string& reason);
     void start_account_sync(AccountState& a, std::uint64_t gen);
     asio::awaitable<void> sync_account(AccountState& a, std::uint64_t gen, std::uint64_t sync_gen);
@@ -1952,10 +1947,10 @@ struct Client::Impl {
                                                                  std::string symbol);
 
     std::mutex trade_mu;  ///< ws_api, spot_ws_api
-    std::shared_ptr<detail::WsApi> ws_api;
-    std::shared_ptr<detail::WsApi> spot_ws_api;
+    std::shared_ptr<net::WsRpc> ws_api;
+    std::shared_ptr<net::WsRpc> spot_ws_api;
     std::atomic<std::uint32_t> order_seq{0};
-    std::shared_ptr<detail::WsApi> trade_api(Market market = Market::Futures);
+    std::shared_ptr<net::WsRpc> trade_api(Market market = Market::Futures);
     asio::awaitable<Result<void>> ensure_instruments(Market market = Market::Futures);
     /// The order (JSON object) or an error. Timeout = sent, outcome unknown.
     asio::awaitable<Result<std::string>> send_trade(const TradeCall& call);
@@ -1982,8 +1977,421 @@ struct Client::Impl {
     std::string new_client_order_id();
 };
 
+// =============================================================================================
+// Transport: Binance on top of http.hpp / websocket.hpp
+//
+// http.hpp and websocket.hpp know nothing about Binance. Everything Binance-specific about
+// talking to it is here: where to connect, how its rate limits are counted and reported, what
+// stream subscribe messages and WebSocket API messages look like, and how REST requests are
+// sent and signed.
+// =============================================================================================
+
+// --- Endpoints and connection settings --------------------------------------------------------
+
+namespace {
+
+Endpoints endpoints(Market m, Environment env) {
+    const bool demo = env == Environment::Demo;
+    if (m == Market::Futures) {
+        return demo ? Endpoints{"demo-fapi.binance.com", "/fapi/v1", "demo-fstream.binance.com",
+                                "testnet.binancefuture.com", "/ws-fapi/v1"}
+                    : Endpoints{"fapi.binance.com", "/fapi/v1", "fstream.binance.com",
+                                "ws-fapi.binance.com", "/ws-fapi/v1"};
+    }
+    return demo ? Endpoints{"demo-api.binance.com", "/api/v3", "demo-stream.binance.com",
+                            "demo-ws-api.binance.com", "/ws-api/v3"}
+                : Endpoints{"api.binance.com", "/api/v3", "stream.binance.com",
+                            "ws-api.binance.com", "/ws-api/v3"};
+}
+
+/// Conservative defaults until exchangeInfo tells us the real ones.
+std::vector<net::RateLimit> default_rate_limits(Market m) {
+    if (m == Market::Futures) {
+        return {{1min, 2400, kWeightBucket}, {10s, 300, kOrderBucket}, {1min, 1200, kOrderBucket}};
+    }
+    return {{1min, 6000, kWeightBucket}, {10s, 100, kOrderBucket}, {24h, 200000, kOrderBucket}};
+}
+
+/// Streams one market-data connection may carry.
+std::size_t max_streams(Market m) { return m == Market::Futures ? 200 : 1024; }
+
+std::string user_agent() { return "binance-connector-cpp/" + std::string(version()); }
+
+net::WsOptions ws_options() {
+    net::WsOptions o;
+    o.max_lifetime = 23h;  // Binance drops connections at 24h; reconnect on our own terms first
+    o.user_agent = user_agent();
+    return o;
+}
+
+/// Which URL path carries a stream. USD-M futures split streams by kind: book data on /public,
+/// everything else (klines, trades, mark price, tickers) on /market. The legacy /stream path
+/// accepts every subscription but only delivers the /public ones.
+std::string stream_target(Market m, std::string_view stream) {
+    if (m == Market::Spot) return "/stream";
+    if (stream.find("@bookTicker") != std::string_view::npos ||
+        stream.find("@depth") != std::string_view::npos || stream == "!bookTicker") {
+        return "/public/stream";
+    }
+    return "/market/stream";
+}
+
+}  // namespace
+
+// --- Rate limits, stream messages, WebSocket API messages -------------------------------------
+
+namespace {
+
+std::vector<net::RateCost> request_cost(int weight, bool is_order) {
+    std::vector<net::RateCost> cost{{kWeightBucket, weight}};
+    if (is_order) cost.push_back({kOrderBucket, 1});
+    return cost;
+}
+
+/// The "1m" of "x-mbx-used-weight-1m". Binance writes minutes as "1m" (spot) or "1M" (futures),
+/// so the unit is case-insensitive.
+std::optional<std::chrono::milliseconds> parse_header_interval(std::string_view s) {
+    if (s.size() < 2) return std::nullopt;
+    std::int64_t n = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size() - 1, n);
+    if (ec != std::errc{} || ptr != s.data() + s.size() - 1 || n <= 0) return std::nullopt;
+    switch (std::tolower(static_cast<unsigned char>(s.back()))) {
+        case 's': return std::chrono::seconds{n};
+        case 'm': return std::chrono::minutes{n};
+        case 'h': return std::chrono::hours{n};
+        case 'd': return std::chrono::days{n};
+        default: return std::nullopt;
+    }
+}
+
+std::optional<int> parse_int(std::string_view s) {
+    int v = 0;
+    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
+    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
+    return v;
+}
+
+/// 429 = slow down, 418 = IP banned: nothing goes to `key` until the time Binance named.
+Error block_until(net::RateLimiter& limiter, const std::string& key, bool banned,
+                  net::RateLimiter::TimePoint until, std::string message) {
+    if (banned) {
+        limiter.block(key, until, Error{ErrorCode::IpBanned, "IP banned by Binance"}, false);
+        return Error{ErrorCode::IpBanned, std::move(message)};
+    }
+    limiter.block(key, until, Error{ErrorCode::RateLimited, "rate limited by Binance"}, true);
+    return Error{ErrorCode::RateLimited, std::move(message)};
+}
+
+/// The first key of a JSON object, without parsing it.
+std::string_view first_key(std::string_view m) {
+    std::size_t i = 0;
+    auto skip_ws = [&] {
+        while (i < m.size() && (m[i] == ' ' || m[i] == '\n' || m[i] == '\r' || m[i] == '\t')) ++i;
+    };
+    skip_ws();
+    if (i >= m.size() || m[i] != '{') return {};
+    ++i;
+    skip_ws();
+    if (i >= m.size() || m[i] != '"') return {};
+    ++i;
+    const auto end = m.find('"', i);
+    if (end == std::string_view::npos) return {};
+    return m.substr(i, end - i);
+}
+
+bool valid_stream_name(std::string_view s) {
+    if (s.empty() || s.size() > 128) return false;
+    return std::all_of(s.begin(), s.end(), [](char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '@' || c == '_' || c == '.' || c == '-' || c == '!';
+    });
+}
+
+}  // namespace
+
+namespace detail {
+
+/// After every REST response: usage from the X-MBX-USED-WEIGHT-* / X-MBX-ORDER-COUNT-* headers
+/// corrects the limiter; 429 and 418 block the host for Retry-After and become errors.
+std::optional<Error> note_http_response(net::RateLimiter& limiter, const std::string& host,
+                                        const net::HttpResponse& res,
+                                        net::RateLimiter::TimePoint now) {
+    std::optional<int> retry_after;
+    for (const auto& [name, value] : res.headers) {
+        if (name == "retry-after") {
+            retry_after = parse_int(value);
+            continue;
+        }
+        int bucket = kWeightBucket;
+        std::string_view suffix;
+        constexpr std::string_view kWeight = "x-mbx-used-weight-";
+        constexpr std::string_view kOrders = "x-mbx-order-count-";
+        if (name.starts_with(kWeight)) {
+            suffix = std::string_view{name}.substr(kWeight.size());
+        } else if (name.starts_with(kOrders)) {
+            suffix = std::string_view{name}.substr(kOrders.size());
+            bucket = kOrderBucket;
+        } else {
+            continue;
+        }
+        const auto interval = parse_header_interval(suffix);
+        const auto used = parse_int(value);
+        if (interval && used) limiter.set_used(host, bucket, *interval, *used, now);
+    }
+    if (res.status != 429 && res.status != 418) return std::nullopt;
+    return block_until(limiter, host, res.status == 418,
+                       now + std::chrono::seconds{retry_after.value_or(60)},
+                       "HTTP " + std::to_string(res.status) + " from " + host + ": " + res.body);
+}
+
+/// A WebSocket API request: {"id":1,"method":"order.place","params":{...}}
+std::string ws_api_message(std::uint64_t id, std::string_view method,
+                           std::string_view params_json) {
+    std::string msg =
+        R"({"id":)" + std::to_string(id) + R"(,"method":")" + std::string(method) + '"';
+    if (!params_json.empty()) msg += R"(,"params":)" + std::string(params_json);
+    return msg + '}';
+}
+
+/// Which request a WebSocket API message answers. msg has net::kMessagePadding bytes after it.
+std::optional<std::uint64_t> ws_api_id(std::string_view msg) {
+    thread_local ondemand::parser parser;
+    ondemand::document doc;
+    std::uint64_t id = 0;
+    if (parser.iterate(msg.data(), msg.size(), msg.size() + net::kMessagePadding).get(doc) ||
+        doc["id"].get_uint64().get(id)) {
+        return std::nullopt;
+    }
+    return id;
+}
+
+/// After every WebSocket API answer:
+///   {"id":1,"status":200,"result":{...},"rateLimits":[{"rateLimitType":"REQUEST_WEIGHT",
+///    "interval":"MINUTE","intervalNum":1,"limit":2400,"count":5}]}
+/// Returns its HTTP-like status. rateLimits corrects the limiter; 429 and 418 block `key`
+/// until error.data.retryAfter and become errors.
+Result<int> note_ws_api_response(net::RateLimiter& limiter, const std::string& key,
+                                 std::string_view msg, net::RateLimiter::TimePoint now) {
+    simdjson::padded_string ps(msg);
+    ondemand::parser parser;
+    ondemand::document doc;
+    if (parser.iterate(ps).get(doc)) return parse_error("WebSocket API response");
+    std::int64_t status = 0;
+    std::ignore = doc["status"].get_int64().get(status);
+
+    ondemand::array limits;
+    if (!doc["rateLimits"].get_array().get(limits)) {
+        for (auto item : limits) {
+            ondemand::object o;
+            if (item.get_object().get(o)) continue;
+            std::string_view type, unit;
+            std::int64_t num = 0, count = 0;
+            if (o["rateLimitType"].get_string().get(type) || o["interval"].get_string().get(unit) ||
+                o["intervalNum"].get_int64().get(num) || o["count"].get_int64().get(count)) {
+                continue;
+            }
+            if (count < 0) continue;  // futures order calls report weight as limit/count -1
+            const auto interval = rate_interval(unit, num);
+            if (!interval || (type != "ORDERS" && type != "REQUEST_WEIGHT")) continue;
+            limiter.set_used(key, type == "ORDERS" ? kOrderBucket : kWeightBucket, *interval,
+                             static_cast<int>(count), now);
+        }
+    }
+    if (status != 429 && status != 418) return static_cast<int>(status);
+
+    auto until = now + std::chrono::seconds{60};
+    std::uint64_t retry_at = 0;  // epoch ms
+    if (!doc.find_field_unordered("error")["data"]["retryAfter"].get_uint64().get(retry_at)) {
+        const auto now_ms =
+            std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
+        const auto secs = (static_cast<std::int64_t>(retry_at) - now_ms + 999) / 1000;
+        until = now + std::chrono::seconds{std::max<std::int64_t>(1, secs)};
+    }
+    return block_until(limiter, key, status == 418, until,
+                       "WebSocket API " + std::to_string(status) + ": " + std::string(msg));
+}
+
+/// Market-data streams: {"method":"SUBSCRIBE","params":["btcusdt@aggTrade"],"id":1}, answered
+/// with {"result":null,"id":1} or {"error":{"code":2,"msg":"..."},"id":1}.
+net::WsProtocol stream_protocol(Market market) {
+    net::WsProtocol p;
+    p.max_topics = max_streams(market);
+    p.valid_topic = valid_stream_name;
+    p.encode = [](bool subscribe, const std::vector<std::string>& streams, std::uint64_t id) {
+        std::string msg = subscribe ? R"({"method":"SUBSCRIBE","params":[)"
+                                    : R"({"method":"UNSUBSCRIBE","params":[)";
+        for (std::size_t i = 0; i < streams.size(); ++i) {
+            if (i) msg += ',';
+            msg += '"';
+            msg += streams[i];  // validated: no characters needing escapes
+            msg += '"';
+        }
+        return msg + R"(],"id":)" + std::to_string(id) + "}";
+    };
+    p.classify = [](std::string_view msg, net::WsAck& ack) {
+        const auto key = first_key(msg);
+        if (key != "result" && key != "id" && key != "error") return net::WsMessageKind::Data;
+        thread_local ondemand::parser parser;
+        ondemand::document doc;
+        std::uint64_t id = 0;
+        if (parser.iterate(msg.data(), msg.size(), msg.size() + net::kMessagePadding).get(doc) ||
+            doc["id"].get_uint64().get(id)) {
+            return net::WsMessageKind::Ignore;
+        }
+        ack.id = id;
+        ondemand::object err;
+        if (!doc["error"].get_object().get(err)) {
+            std::int64_t code = 0;
+            std::string_view text;
+            std::ignore = err["code"].get_int64().get(code);
+            std::ignore = err["msg"].get_string().get(text);
+            ack.result = Error{ErrorCode::Exchange, std::string(text), static_cast<int>(code)};
+        }
+        return net::WsMessageKind::Ack;
+    };
+    return p;
+}
+
+}  // namespace detail
+
+// --- Requests: rate-limited, public, signed ---------------------------------------------------
+
+asio::awaitable<std::optional<Error>> Client::Impl::throttle(std::string key, int weight,
+                                                             bool is_order) {
+    const auto cost = request_cost(weight, is_order);
+    for (;;) {
+        auto wait =
+            limiter.reserve(key, cost, std::chrono::system_clock::now(), config.request_timeout);
+        if (!wait) co_return wait.error();
+        if (wait->count() == 0) co_return std::nullopt;
+        asio::steady_timer timer(*io, *wait);
+        co_await timer.async_wait(kAwait);
+    }
+}
+
+asio::awaitable<Result<net::HttpResponse>> Client::Impl::send_http(net::HttpRequest req, int weight,
+                                                                   bool is_order) {
+    const std::string host = req.host;
+    if (auto refused = co_await throttle(host, weight, is_order)) co_return *refused;
+    auto r = co_await http->co_request(std::move(req));
+    if (!r) co_return r.error();
+    if (auto e = detail::note_http_response(limiter, host, *r, std::chrono::system_clock::now())) {
+        co_return *e;
+    }
+    co_return r;
+}
+
+asio::awaitable<Result<WsApiResponse>> Client::Impl::ws_api_request(std::shared_ptr<net::WsRpc> api,
+                                                                    std::string limit_key,
+                                                                    WsApiCall call) {
+    if (!api->is_open()) co_return Error{ErrorCode::Network, "WebSocket API not connected"};
+    if (auto refused = co_await throttle(limit_key, call.weight, call.is_order)) {
+        co_return *refused;
+    }
+    net::WsRpc::Encoder build = [method = call.method,
+                                 params = call.params_json](std::uint64_t id) {
+        return detail::ws_api_message(id, method, params);
+    };
+    auto r = co_await api->co_request(std::move(build));
+    if (!r) {
+        Error e = r.error();
+        if (e.code == ErrorCode::Timeout) e.message = call.method + ": " + e.message;
+        co_return e;
+    }
+    auto status =
+        detail::note_ws_api_response(limiter, limit_key, *r, std::chrono::system_clock::now());
+    if (!status) co_return status.error();
+    co_return WsApiResponse{*status, std::move(*r)};
+}
+
+asio::awaitable<Result<std::string>> Client::Impl::get(MarketState& ms, std::string target,
+                                                       int weight) {
+    // Requests are built before co_await: GCC 14 crashes on some braced temporaries in co_await.
+    net::HttpRequest req;
+    req.host = ms.ep.rest_host;
+    req.target = std::move(target);
+    auto r = co_await send_http(std::move(req), weight);
+    if (!r) co_return r.error();
+    if (r->status != 200) co_return api_error(*r);
+    co_return std::move(r->body);
+}
+
+std::optional<Error> Client::Impl::missing_keys() const {
+    if (config.credentials.api_key.empty() || config.credentials.hmac_secret.empty()) {
+        return Error{ErrorCode::InvalidArgument,
+                     "account data needs Config::credentials (api_key and hmac_secret)"};
+    }
+    return std::nullopt;
+}
+
+asio::awaitable<Result<void>> Client::Impl::sync_time() {
+    const std::int64_t before = now_ms();
+    auto body = co_await get(futures, "/fapi/v1/time", 1);
+    const std::int64_t after = now_ms();
+    if (!body) co_return body.error();
+    auto server = parse_root_object(*body, "time", [](ondemand::object o) -> Result<std::int64_t> {
+        std::int64_t t = 0;
+        if (!get_field(o, "serverTime", t)) return parse_error("time");
+        return t;
+    });
+    if (!server) co_return server.error();
+    time_offset_ms = *server - (before + after) / 2;
+    time_synced = true;
+    co_return Result<void>{};
+}
+
+asio::awaitable<Result<std::string>> Client::Impl::signed_request(net::http::verb method,
+                                                                  std::string path,
+                                                                  std::string params, int weight,
+                                                                  bool is_order, Market market) {
+    if (auto e = missing_keys()) co_return *e;
+    if (!time_synced) (void)co_await sync_time();  // without it: our own clock
+    for (int attempt = 0;; ++attempt) {
+        std::string query = params;
+        if (!query.empty()) query += '&';
+        query += "recvWindow=" + std::to_string(config.recv_window.count()) +
+                 "&timestamp=" + std::to_string(server_now());
+        query += "&signature=" + detail::hmac_sha256_hex(config.credentials.hmac_secret, query);
+        net::HttpRequest req;
+        req.method = method;
+        req.host = state(market).ep.rest_host;
+        req.target = path + "?" + query;
+        req.headers = {{"X-MBX-APIKEY", config.credentials.api_key}};
+        req.idempotent = method == net::http::verb::get;
+        auto r = co_await send_http(std::move(req), weight, is_order);
+        if (!r) co_return r.error();
+        if (r->status == 200) co_return std::move(r->body);
+        Error err = api_error(*r);
+        // 5xx: Binance got the request, but whether it executed is unknown.
+        if (r->status >= 500) err.code = ErrorCode::Timeout;
+        if (err.exchange_code == -1021 && attempt == 0) {  // timestamp outside recvWindow
+            (void)co_await sync_time();
+            continue;
+        }
+        co_return err;
+    }
+}
+
+asio::awaitable<Result<std::string>> Client::Impl::key_request(net::http::verb method,
+                                                               std::string path) {
+    if (auto e = missing_keys()) co_return *e;
+    net::HttpRequest req;
+    req.method = method;
+    req.host = futures.ep.rest_host;
+    req.target = std::move(path);
+    req.headers = {{"X-MBX-APIKEY", config.credentials.api_key}};
+    auto r = co_await send_http(std::move(req));
+    if (!r) co_return r.error();
+    if (r->status != 200) co_return api_error(*r);
+    co_return std::move(r->body);
+}
+
+// =============================================================================================
+// Start-up and shutdown
+// =============================================================================================
+
 Client::Impl::Impl(Config cfg)
-    : config(std::move(cfg)), tls(detail::make_tls_context()), limiter(0.9) {
+    : config(std::move(cfg)), tls(net::make_tls_context()), limiter(0.9) {
     logger = config.logger ? config.logger : std::make_shared<SpdLogger>();
 
     if (!config.credentials.ed25519_private_key.empty()) {
@@ -1994,7 +2402,10 @@ Client::Impl::Impl(Config cfg)
 
     io.emplace();
     work.emplace(io->get_executor());
-    http = detail::HttpClient::create(io->get_executor(), tls, limiter, config.request_timeout);
+    net::HttpOptions http_options;
+    http_options.timeout = config.request_timeout;
+    http_options.user_agent = user_agent();
+    http = net::HttpClient::create(io->get_executor(), tls, std::move(http_options));
 
     for (Market m : {Market::Futures, Market::Spot}) {
         auto& ms = state(m);
@@ -2054,43 +2465,31 @@ Client::Impl::~Impl() {
     io.reset();
 }
 
-asio::awaitable<Result<std::string>> Client::Impl::get(MarketState& ms, std::string target,
-                                                       int weight) {
-    // Requests are built before co_await: GCC 14 crashes on some braced temporaries in co_await.
-    detail::HttpRequest req;
-    req.host = ms.ep.rest_host;
-    req.target = std::move(target);
-    req.weight = weight;
-    auto r = co_await http->co_request(std::move(req));
-    if (!r) co_return r.error();
-    if (r->status != 200) co_return api_error(*r);
-    co_return std::move(r->body);
-}
-
 // =============================================================================================
-// 5. Market-data streams
+// Market-data streams
 // =============================================================================================
 
-std::shared_ptr<detail::WsStream> Client::Impl::assign_conn(MarketState& ms,
-                                                            const std::string& stream,
-                                                            std::size_t& index) {
+std::shared_ptr<net::WsSubscriptions> Client::Impl::assign_conn(MarketState& ms,
+                                                                const std::string& stream,
+                                                                std::size_t& index) {
     const std::string target = stream_target(ms.market, stream);
-    detail::WsOptions opts;
-    opts.max_streams = ms.market == Market::Futures ? 200 : 1024;
+    net::WsOptions opts = ws_options();
+    // Binance allows 10 incoming messages per second on futures, 5 on spot, pongs included.
     opts.max_messages_per_second = ms.market == Market::Futures ? 4 : 2;
     index = ms.conns.size();
     for (std::size_t i = 0; i < ms.conns.size(); ++i) {
-        if (ms.conns[i].target == target && ms.conns[i].load < opts.max_streams) {
+        if (ms.conns[i].target == target && ms.conns[i].load < max_streams(ms.market)) {
             index = i;
             break;
         }
     }
     if (index == ms.conns.size()) {
         const std::size_t i = index;
-        auto c = detail::WsStream::create(
+        auto c = net::WsSubscriptions::create(
             io->get_executor(), tls, {ms.ep.stream_host, "443", target}, opts,
+            detail::stream_protocol(ms.market),
             [this, &ms](std::string_view msg) { on_stream_message(ms, msg); },
-            [this, &ms, i](detail::WsState st, const std::string& reason) {
+            [this, &ms, i](net::WsState st, const std::string& reason) {
                 on_stream_state(ms, i, st, reason);
             });
         ms.conns.push_back({target, c});
@@ -2104,7 +2503,7 @@ void Client::Impl::on_stream_message(MarketState& ms, std::string_view msg) {
     // {"stream":"btcusdt@kline_1m","data":{...}}; msg has kMessagePadding bytes after it.
     thread_local ondemand::parser parser;
     ondemand::document doc;
-    if (parser.iterate(msg.data(), msg.size(), msg.size() + detail::kMessagePadding).get(doc)) {
+    if (parser.iterate(msg.data(), msg.size(), msg.size() + net::kMessagePadding).get(doc)) {
         log(LogLevel::Warn, "unparseable stream message: " + std::string(msg.substr(0, 200)));
         return;
     }
@@ -2139,7 +2538,7 @@ void Client::Impl::on_stream_message(MarketState& ms, std::string_view msg) {
     }
 }
 
-void Client::Impl::on_stream_state(MarketState& ms, std::size_t conn, detail::WsState st,
+void Client::Impl::on_stream_state(MarketState& ms, std::size_t conn, net::WsState st,
                                    const std::string& reason) {
     std::string name;
     std::vector<std::shared_ptr<WatchState>> resync;
@@ -2148,7 +2547,7 @@ void Client::Impl::on_stream_state(MarketState& ms, std::size_t conn, detail::Ws
         if (conn >= ms.conns.size()) return;
         name = std::string(to_string(ms.market)) + " stream " + ms.conns[conn].target + " #" +
                std::to_string(conn);
-        if (st == detail::WsState::Connecting) {
+        if (st == net::WsState::Connecting) {
             ms.conns[conn].open = false;
             for (auto& [key, w] : ms.watches) {
                 if (w->conn != conn || !w->subscribed) continue;
@@ -2158,7 +2557,7 @@ void Client::Impl::on_stream_state(MarketState& ms, std::size_t conn, detail::Ws
                     w->status = StreamStatus::Stale;
                 }
             }
-        } else if (st == detail::WsState::Open) {
+        } else if (st == net::WsState::Open) {
             ms.conns[conn].open = true;
             for (auto& [key, w] : ms.watches) {
                 if (w->conn != conn || !w->lost) continue;
@@ -2169,9 +2568,9 @@ void Client::Impl::on_stream_state(MarketState& ms, std::size_t conn, detail::Ws
         }
     }
 
-    if (st == detail::WsState::Connecting) {
+    if (st == net::WsState::Connecting) {
         log(LogLevel::Warn, name + " disconnected: " + reason);
-    } else if (st == detail::WsState::Open) {
+    } else if (st == net::WsState::Open) {
         log(LogLevel::Info, name + " connected" + (reason.empty() ? "" : ": " + reason));
     }
     for (auto& w : resync) start_sync(ms, w, false);
@@ -2272,7 +2671,7 @@ void Client::Impl::fail_watch(MarketState& ms, const std::shared_ptr<WatchState>
 }
 
 void Client::Impl::remove_watch(MarketState& ms, const std::string& stream) {
-    std::shared_ptr<detail::WsStream> conn;
+    std::shared_ptr<net::WsSubscriptions> conn;
     std::vector<Done> waiting;
     {
         std::lock_guard lock(ms.mu);
@@ -2314,14 +2713,14 @@ bool is_permanent(const Error& e) {
 }  // namespace
 
 // =============================================================================================
-// 6. Instruments
+// Instruments
 // =============================================================================================
 
 asio::awaitable<Result<void>> Client::Impl::load_instruments(MarketState& ms) {
     auto body =
         co_await get(ms, ms.ep.api_prefix + "/exchangeInfo", ms.market == Market::Futures ? 1 : 20);
     if (!body) co_return body.error();
-    std::vector<detail::RateLimit> limits;
+    std::vector<net::RateLimit> limits;
     auto parsed = detail::parse_exchange_info(ms.market, *body, &limits);
     if (!parsed) co_return parsed.error();
     if (!limits.empty()) limiter.set_limits(ms.ep.rest_host, limits);
@@ -2360,7 +2759,7 @@ asio::awaitable<void> Client::Impl::refresh_instruments(MarketState& ms) {
 }
 
 // =============================================================================================
-// 7. Candles
+// Candles
 // =============================================================================================
 
 namespace {
@@ -2527,7 +2926,7 @@ asio::awaitable<Result<std::vector<Candle>>> Client::Impl::fetch_klines_since(
 }
 
 // =============================================================================================
-// 8. Latest-value watches: trades, book ticker, 24h ticker, mark price
+// Latest-value watches: trades, book ticker, 24h ticker, mark price
 // =============================================================================================
 
 template <class T>
@@ -2643,7 +3042,7 @@ Result<T> Client::Impl::get_value(Market market, std::string_view symbol) {
 }
 
 // =============================================================================================
-// 8b. Order book
+// Order book
 // =============================================================================================
 //
 // Partial (5/10/20): every message is a fresh top N and replaces the book; the REST snapshot only
@@ -2768,83 +3167,7 @@ asio::awaitable<void> Client::Impl::sync_book(MarketState& ms, std::shared_ptr<B
 }
 
 // =============================================================================================
-// 9. Signed requests
-// =============================================================================================
-
-std::optional<Error> Client::Impl::missing_keys() const {
-    if (config.credentials.api_key.empty() || config.credentials.hmac_secret.empty()) {
-        return Error{ErrorCode::InvalidArgument,
-                     "account data needs Config::credentials (api_key and hmac_secret)"};
-    }
-    return std::nullopt;
-}
-
-asio::awaitable<Result<void>> Client::Impl::sync_time() {
-    const std::int64_t before = now_ms();
-    auto body = co_await get(futures, "/fapi/v1/time", 1);
-    const std::int64_t after = now_ms();
-    if (!body) co_return body.error();
-    auto server = parse_root_object(*body, "time", [](ondemand::object o) -> Result<std::int64_t> {
-        std::int64_t t = 0;
-        if (!get_field(o, "serverTime", t)) return parse_error("time");
-        return t;
-    });
-    if (!server) co_return server.error();
-    time_offset_ms = *server - (before + after) / 2;
-    time_synced = true;
-    co_return Result<void>{};
-}
-
-asio::awaitable<Result<std::string>> Client::Impl::signed_request(detail::http::verb method,
-                                                                  std::string path,
-                                                                  std::string params, int weight,
-                                                                  bool is_order, Market market) {
-    if (auto e = missing_keys()) co_return *e;
-    if (!time_synced) (void)co_await sync_time();  // without it: our own clock
-    for (int attempt = 0;; ++attempt) {
-        std::string query = params;
-        if (!query.empty()) query += '&';
-        query += "recvWindow=" + std::to_string(config.recv_window.count()) +
-                 "&timestamp=" + std::to_string(server_now());
-        query += "&signature=" + detail::hmac_sha256_hex(config.credentials.hmac_secret, query);
-        detail::HttpRequest req;
-        req.method = method;
-        req.host = state(market).ep.rest_host;
-        req.target = path + "?" + query;
-        req.headers = {{"X-MBX-APIKEY", config.credentials.api_key}};
-        req.weight = weight;
-        req.is_order = is_order;
-        req.idempotent = method == detail::http::verb::get;
-        auto r = co_await http->co_request(std::move(req));
-        if (!r) co_return r.error();
-        if (r->status == 200) co_return std::move(r->body);
-        Error err = api_error(*r);
-        // 5xx: Binance got the request, but whether it executed is unknown.
-        if (r->status >= 500) err.code = ErrorCode::Timeout;
-        if (err.exchange_code == -1021 && attempt == 0) {  // timestamp outside recvWindow
-            (void)co_await sync_time();
-            continue;
-        }
-        co_return err;
-    }
-}
-
-asio::awaitable<Result<std::string>> Client::Impl::key_request(detail::http::verb method,
-                                                               std::string path) {
-    if (auto e = missing_keys()) co_return *e;
-    detail::HttpRequest req;
-    req.method = method;
-    req.host = futures.ep.rest_host;
-    req.target = std::move(path);
-    req.headers = {{"X-MBX-APIKEY", config.credentials.api_key}};
-    auto r = co_await http->co_request(std::move(req));
-    if (!r) co_return r.error();
-    if (r->status != 200) co_return api_error(*r);
-    co_return std::move(r->body);
-}
-
-// =============================================================================================
-// 10. Account (futures and spot)
+// Account (futures and spot)
 // =============================================================================================
 //
 // One user data stream per market, shared by every account watch; the first watch opens it,
@@ -3121,17 +3444,14 @@ asio::awaitable<void> Client::Impl::start_account(AccountState& a, std::uint64_t
 
 void Client::Impl::start_spot_stream(AccountState& a, std::uint64_t gen) {
     const auto& ep = spot.ep;
-    detail::WsOptions opts;
-    opts.raw = true;
-    opts.max_messages_per_second = 0;
-    std::shared_ptr<detail::WsStream> ws;
+    std::shared_ptr<net::WsConnection> ws;
     {
         std::lock_guard lock(a.mu);
         if (!a.active || a.gen != gen) return;
-        ws = detail::WsStream::create(
-            io->get_executor(), tls, {ep.ws_api_host, "443", ep.ws_api_target}, opts,
+        ws = net::WsConnection::create(
+            io->get_executor(), tls, {ep.ws_api_host, "443", ep.ws_api_target}, ws_options(),
             [this, &a, gen](std::string_view msg) { on_user_message(a, gen, msg); },
-            [this, &a, gen](detail::WsState st, const std::string& reason) {
+            [this, &a, gen](net::WsState st, const std::string& reason) {
                 on_user_state(a, gen, st, reason);
             });
         a.ws = ws;
@@ -3145,16 +3465,16 @@ asio::awaitable<void> Client::Impl::start_futures_stream(AccountState& a, std::u
         auto key = co_await create_listen_key();
         if (key) {
             auto keepalive = std::make_shared<asio::steady_timer>(*io);
-            std::shared_ptr<detail::WsStream> ws;
+            std::shared_ptr<net::WsConnection> ws;
             {
                 std::lock_guard lock(a.mu);
                 if (!a.active || a.gen != gen) co_return;
                 a.listen_key = *key;
-                ws = detail::WsStream::create(
+                ws = net::WsConnection::create(
                     io->get_executor(), tls,
-                    {futures.ep.stream_host, "443", user_stream_target(*key)}, detail::WsOptions{},
+                    {futures.ep.stream_host, "443", user_stream_target(*key)}, ws_options(),
                     [this, &a, gen](std::string_view msg) { on_user_message(a, gen, msg); },
-                    [this, &a, gen](detail::WsState st, const std::string& reason) {
+                    [this, &a, gen](net::WsState st, const std::string& reason) {
                         on_user_state(a, gen, st, reason);
                     });
                 a.ws = ws;
@@ -3179,7 +3499,7 @@ asio::awaitable<void> Client::Impl::start_futures_stream(AccountState& a, std::u
 }
 
 asio::awaitable<Result<std::string>> Client::Impl::create_listen_key() {
-    auto body = co_await key_request(detail::http::verb::post, "/fapi/v1/listenKey");
+    auto body = co_await key_request(net::http::verb::post, "/fapi/v1/listenKey");
     if (!body) co_return body.error();
     co_return parse_root_object(*body, "listenKey", [](ondemand::object o) -> Result<std::string> {
         std::string key;
@@ -3201,7 +3521,7 @@ asio::awaitable<void> Client::Impl::keep_listen_key_alive(
             if (!a.active || a.gen != gen) co_return;
         }
         (void)co_await sync_time();  // keep the clock offset fresh for signed requests
-        auto r = co_await key_request(detail::http::verb::put, "/fapi/v1/listenKey");
+        auto r = co_await key_request(net::http::verb::put, "/fapi/v1/listenKey");
         wait = std::chrono::minutes{30};
         if (r) continue;
         if (r.error().exchange_code == -1125) {  // "This listenKey does not exist."
@@ -3224,7 +3544,7 @@ asio::awaitable<void> Client::Impl::renew_listen_key(std::uint64_t gen) {
     auto backoff = std::chrono::milliseconds{1000};
     for (;;) {
         auto key = co_await create_listen_key();
-        std::shared_ptr<detail::WsStream> ws;
+        std::shared_ptr<net::WsConnection> ws;
         {
             std::lock_guard lock(a.mu);
             if (!a.active || a.gen != gen) co_return;
@@ -3250,7 +3570,7 @@ void Client::Impl::on_user_message(AccountState& a, std::uint64_t gen, std::stri
     using Kind = detail::UserEvent::Kind;
     thread_local ondemand::parser parser;
     ondemand::document doc;
-    if (parser.iterate(msg.data(), msg.size(), msg.size() + detail::kMessagePadding).get(doc)) {
+    if (parser.iterate(msg.data(), msg.size(), msg.size() + net::kMessagePadding).get(doc)) {
         log(LogLevel::Warn, "account: unparseable message: " + std::string(msg.substr(0, 300)));
         return;
     }
@@ -3268,7 +3588,7 @@ void Client::Impl::on_user_message(AccountState& a, std::uint64_t gen, std::stri
     if (ev->kind == Kind::Other) return;
 
     if (ev->kind == Kind::ListenKeyExpired || ev->kind == Kind::StreamTerminated) {
-        std::shared_ptr<detail::WsStream> ws;
+        std::shared_ptr<net::WsConnection> ws;
         {
             std::lock_guard lock(a.mu);
             if (!a.active || a.gen != gen) return;
@@ -3332,7 +3652,7 @@ void Client::Impl::on_spot_subscribed(AccountState& a, std::uint64_t gen, ondema
     Error e{ErrorCode::Exchange, "user data subscribe: " + std::string(text),
             static_cast<int>(code)};
     bool loaded = false;
-    std::shared_ptr<detail::WsStream> ws;
+    std::shared_ptr<net::WsConnection> ws;
     {
         std::lock_guard lock(a.mu);
         if (!a.active || a.gen != gen) return;
@@ -3347,17 +3667,17 @@ void Client::Impl::on_spot_subscribed(AccountState& a, std::uint64_t gen, ondema
     if (ws) ws->reconnect();
 }
 
-void Client::Impl::on_user_state(AccountState& a, std::uint64_t gen, detail::WsState st,
+void Client::Impl::on_user_state(AccountState& a, std::uint64_t gen, net::WsState st,
                                  const std::string& reason) {
     bool reload = false, subscribe = false;
-    std::shared_ptr<detail::WsStream> ws;
+    std::shared_ptr<net::WsConnection> ws;
     {
         std::lock_guard lock(a.mu);
         if (!a.active || a.gen != gen) return;
-        if (st == detail::WsState::Connecting) {
+        if (st == net::WsState::Connecting) {
             a.open = false;
             a.syncing = true;
-        } else if (st == detail::WsState::Open) {
+        } else if (st == net::WsState::Open) {
             if (a.market == Market::Spot) {
                 subscribe = true;  // open once Binance confirms the subscription
                 ws = a.ws;
@@ -3369,9 +3689,9 @@ void Client::Impl::on_user_state(AccountState& a, std::uint64_t gen, detail::WsS
         }
     }
     const std::string name = std::string(market_label(a.market)) + " account stream";
-    if (st == detail::WsState::Connecting) {
+    if (st == net::WsState::Connecting) {
         log(LogLevel::Warn, name + " disconnected: " + reason);
-    } else if (st == detail::WsState::Open) {
+    } else if (st == net::WsState::Open) {
         log(LogLevel::Info, name + " connected");
     }
     if (subscribe && ws) {
@@ -3398,31 +3718,31 @@ void Client::Impl::start_account_sync(AccountState& a, std::uint64_t gen) {
 // --- Account REST calls -----------------------------------------------------------------------
 
 asio::awaitable<Result<detail::AccountSettings>> Client::Impl::rest_account_config() {
-    auto body = co_await signed_request(detail::http::verb::get, "/fapi/v1/accountConfig", "", 5);
+    auto body = co_await signed_request(net::http::verb::get, "/fapi/v1/accountConfig", "", 5);
     if (!body) co_return body.error();
     co_return detail::parse_account_config(*body);
 }
 
 asio::awaitable<Result<std::vector<Balance>>> Client::Impl::rest_balances(Market market) {
     if (market == Market::Spot) {
-        auto body = co_await signed_request(detail::http::verb::get, "/api/v3/account",
+        auto body = co_await signed_request(net::http::verb::get, "/api/v3/account",
                                             "omitZeroBalances=true", 20, false, Market::Spot);
         if (!body) co_return body.error();
         co_return detail::parse_spot_account(*body);
     }
-    auto body = co_await signed_request(detail::http::verb::get, "/fapi/v3/balance", "", 5);
+    auto body = co_await signed_request(net::http::verb::get, "/fapi/v3/balance", "", 5);
     if (!body) co_return body.error();
     co_return detail::parse_futures_balances(*body);
 }
 
 asio::awaitable<Result<std::vector<detail::SymbolSettings>>> Client::Impl::rest_symbol_config() {
-    auto body = co_await signed_request(detail::http::verb::get, "/fapi/v1/symbolConfig", "", 5);
+    auto body = co_await signed_request(net::http::verb::get, "/fapi/v1/symbolConfig", "", 5);
     if (!body) co_return body.error();
     co_return detail::parse_symbol_config(*body);
 }
 
 asio::awaitable<Result<std::vector<Position>>> Client::Impl::rest_position_risk() {
-    auto body = co_await signed_request(detail::http::verb::get, "/fapi/v3/positionRisk", "", 5);
+    auto body = co_await signed_request(net::http::verb::get, "/fapi/v3/positionRisk", "", 5);
     if (!body) co_return body.error();
     co_return detail::parse_position_risk(*body);
 }
@@ -3433,14 +3753,14 @@ asio::awaitable<Result<std::vector<Order>>> Client::Impl::rest_open_orders(Marke
     std::string params = symbol.empty() ? std::string() : "symbol=" + symbol;
     if (market == Market::Spot) {
         const int weight = symbol.empty() ? 80 : 6;
-        auto body = co_await signed_request(detail::http::verb::get, "/api/v3/openOrders",
+        auto body = co_await signed_request(net::http::verb::get, "/api/v3/openOrders",
                                             std::move(params), weight, false, Market::Spot);
         if (!body) co_return body.error();
         co_return detail::parse_spot_open_orders(*body);
     }
     const char* path = is_algo ? "/fapi/v1/openAlgoOrders" : "/fapi/v1/openOrders";
     const int weight = symbol.empty() ? 40 : 1;
-    auto body = co_await signed_request(detail::http::verb::get, path, std::move(params), weight);
+    auto body = co_await signed_request(net::http::verb::get, path, std::move(params), weight);
     if (!body) co_return body.error();
     if (is_algo) co_return detail::parse_open_algo_orders(*body);
     co_return detail::parse_open_orders(*body);
@@ -3732,7 +4052,7 @@ void Client::Impl::apply_user_event(AccountState& a, const detail::UserEvent& ev
 }
 
 // =============================================================================================
-// 11. Trading (futures and spot)
+// Trading (futures and spot)
 // =============================================================================================
 //
 // WebSocket API while its session is up, else REST. WS Network error: not sent -> REST.
@@ -4116,7 +4436,7 @@ std::string ws_signed_params(Params params, std::string_view api_key, std::strin
 
 }  // namespace detail
 
-std::shared_ptr<detail::WsApi> Client::Impl::trade_api(Market market) {
+std::shared_ptr<net::WsRpc> Client::Impl::trade_api(Market market) {
     std::lock_guard lock(trade_mu);
     auto& api = market == Market::Futures ? ws_api : spot_ws_api;
     if (!api) {
@@ -4124,16 +4444,15 @@ std::shared_ptr<detail::WsApi> Client::Impl::trade_api(Market market) {
         const std::string name =
             market == Market::Futures ? "trading session" : "spot trading session";
         limiter.set_limits(ep.ws_api_host, default_rate_limits(market));
-        api = detail::WsApi::create(io->get_executor(), tls,
-                                    {ep.ws_api_host, "443", ep.ws_api_target}, detail::WsOptions{},
-                                    limiter, ep.ws_api_host, config.request_timeout,
-                                    [this, name](detail::WsState st, const std::string& reason) {
-                                        if (st == detail::WsState::Open) {
-                                            log(LogLevel::Info, name + " connected");
-                                        } else if (st == detail::WsState::Connecting) {
-                                            log(LogLevel::Warn, name + " disconnected: " + reason);
-                                        }
-                                    });
+        api = net::WsRpc::create(io->get_executor(), tls, {ep.ws_api_host, "443", ep.ws_api_target},
+                                 ws_options(), config.request_timeout, detail::ws_api_id,
+                                 [this, name](net::WsState st, const std::string& reason) {
+                                     if (st == net::WsState::Open) {
+                                         log(LogLevel::Info, name + " connected");
+                                     } else if (st == net::WsState::Connecting) {
+                                         log(LogLevel::Warn, name + " disconnected: " + reason);
+                                     }
+                                 });
         api->start();
     }
     return api;
@@ -4174,13 +4493,12 @@ asio::awaitable<Result<std::string>> Client::Impl::send_trade(const TradeCall& c
     auto api = c.ws_method.empty() ? nullptr : trade_api(c.market);
     if (api && api->is_open()) {
         if (!time_synced) (void)co_await sync_time();
-        detail::WsApiCall ws_call{
-            c.ws_method,
-            detail::ws_signed_params(c.params, config.credentials.api_key,
-                                     config.credentials.hmac_secret, server_now(),
-                                     config.recv_window.count()),
-            1, c.is_order};
-        auto r = co_await api->co_request(std::move(ws_call));
+        WsApiCall ws_call{c.ws_method,
+                          detail::ws_signed_params(c.params, config.credentials.api_key,
+                                                   config.credentials.hmac_secret, server_now(),
+                                                   config.recv_window.count()),
+                          1, c.is_order};
+        auto r = co_await ws_api_request(api, state(c.market).ep.ws_api_host, std::move(ws_call));
         if (r) {
             log(LogLevel::Debug, c.ws_method + " over the WebSocket API");
             auto result = ws_api_result(r->body);
@@ -4218,7 +4536,7 @@ asio::awaitable<Result<Order>> Client::Impl::lookup_order(const OrderRef& ref, M
     const char* path = spot_market ? "/api/v3/order"
                        : algo      ? "/fapi/v1/algoOrder"
                                    : "/fapi/v1/order";
-    auto body = co_await signed_request(detail::http::verb::get, path, query_string(p),
+    auto body = co_await signed_request(net::http::verb::get, path, query_string(p),
                                         spot_market ? 4 : 1, false, market);
     if (!body) {
         if (body.error().exchange_code == -2013) {  // "Order does not exist."
@@ -4284,7 +4602,7 @@ asio::awaitable<Result<Order>> Client::Impl::create_order(OrderRequest req, bool
     TradeCall call;
     if (spot_market) {
         call = TradeCall{"order.place",
-                         detail::http::verb::post,
+                         net::http::verb::post,
                          "/api/v3/order",
                          detail::spot_order_params(req, client_id),
                          1,
@@ -4292,7 +4610,7 @@ asio::awaitable<Result<Order>> Client::Impl::create_order(OrderRequest req, bool
                          Market::Spot};
     } else {
         call = TradeCall{algo ? "algoOrder.place" : "order.place",
-                         detail::http::verb::post,
+                         net::http::verb::post,
                          algo ? "/fapi/v1/algoOrder" : "/fapi/v1/order",
                          detail::futures_order_params(req, client_id),
                          1,
@@ -4350,7 +4668,7 @@ asio::awaitable<Result<Order>> Client::Impl::cancel_order(OrderRef ref, bool res
         ref.symbol = *sym;
     }
     TradeCall call;
-    call.verb = detail::http::verb::delete_;
+    call.verb = net::http::verb::delete_;
     if (ref.is_algo) {
         call.ws_method = "algoOrder.cancel";
         call.path = "/fapi/v1/algoOrder";
@@ -4456,7 +4774,7 @@ asio::awaitable<Result<Order>> Client::Impl::amend_order(AmendRequest req, bool 
     as_limit.price = req.price;
     if (auto e = detail::validate_futures_order(as_limit, ins, std::nullopt)) co_return *e;
 
-    TradeCall call{"order.modify", detail::http::verb::put, "/fapi/v1/order", {}, 1, true};
+    TradeCall call{"order.modify", net::http::verb::put, "/fapi/v1/order", {}, 1, true};
     call.params.emplace_back("symbol", req.symbol);
     if (req.order_id) {
         call.params.emplace_back("orderId", std::to_string(*req.order_id));
@@ -4483,7 +4801,7 @@ asio::awaitable<Result<void>> Client::Impl::cancel_all_orders(std::string symbol
     if (!sym) co_return invalid_symbol(symbol);
     if (market == Market::Spot) {
         const TradeCall call{"",
-                             detail::http::verb::delete_,
+                             net::http::verb::delete_,
                              "/api/v3/openOrders",
                              {{"symbol", *sym}},
                              1,
@@ -4495,7 +4813,7 @@ asio::awaitable<Result<void>> Client::Impl::cancel_all_orders(std::string symbol
         co_return Result<void>{};
     }
     for (const char* path : {"/fapi/v1/allOpenOrders", "/fapi/v1/algoOpenOrders"}) {
-        const TradeCall call{"", detail::http::verb::delete_, path, {{"symbol", *sym}}, 1, false};
+        const TradeCall call{"", net::http::verb::delete_, path, {{"symbol", *sym}}, 1, false};
         auto r = co_await send_trade_rest(call);
         if (!r) co_return r.error();
     }
@@ -4522,7 +4840,7 @@ asio::awaitable<Result<Order>> Client::Impl::fetch_order(OrderRef ref, Market ma
 
 asio::awaitable<Result<void>> Client::Impl::set_position_mode(bool hedge) {
     auto r =
-        co_await signed_request(detail::http::verb::post, "/fapi/v1/positionSide/dual",
+        co_await signed_request(net::http::verb::post, "/fapi/v1/positionSide/dual",
                                 std::string("dualSidePosition=") + (hedge ? "true" : "false"), 1);
     if (!r && r.error().exchange_code != -4059) co_return r.error();  // -4059: already so
     // No event tells the stream about this: reload the account.
@@ -4663,7 +4981,7 @@ asio::awaitable<std::vector<Result<Order>>> Client::Impl::create_orders(
                                                           *regular[k].request.client_order_id));
         }
         const TradeCall call{"",
-                             detail::http::verb::post,
+                             net::http::verb::post,
                              "/fapi/v1/batchOrders",
                              {{"batchOrders", batch_json(orders)}},
                              5,
@@ -4740,7 +5058,7 @@ asio::awaitable<std::vector<Result<Order>>> Client::Impl::cancel_orders(
             list += "]";
             const TradeCall call{
                 "",
-                detail::http::verb::delete_,
+                net::http::verb::delete_,
                 "/fapi/v1/batchOrders",
                 {{"symbol", symbol}, {by_id ? "orderIdList" : "origClientOrderIdList", list}},
                 1,
@@ -4804,7 +5122,7 @@ void TestHook::drop_account_events(Client& c, Market market, bool drop) {
 
 void TestHook::reconnect_account(Client& c, Market market) {
     auto& a = c.impl_->account_of(market);
-    std::shared_ptr<WsStream> ws;
+    std::shared_ptr<net::WsConnection> ws;
     {
         std::lock_guard lock(a.mu);
         ws = a.ws;
@@ -4815,8 +5133,10 @@ void TestHook::reconnect_account(Client& c, Market market) {
 }  // namespace detail
 
 // =============================================================================================
-// 12. Public API
+// Public API
 // =============================================================================================
+
+std::string_view version() noexcept { return "0.2.0"; }
 
 namespace {
 
@@ -5473,8 +5793,8 @@ namespace {
 
 asio::awaitable<Result<void>> post_setting(Client::Impl& impl, std::string path, std::string params,
                                            int already_code) {
-    auto r = co_await impl.signed_request(detail::http::verb::post, std::move(path),
-                                          std::move(params), 1);
+    auto r =
+        co_await impl.signed_request(net::http::verb::post, std::move(path), std::move(params), 1);
     if (!r && r.error().exchange_code != already_code) co_return r.error();
     co_return Result<void>{};
 }
@@ -5511,7 +5831,7 @@ Result<CommissionRate> Client::get_commission_rate_rest_api(std::string_view sym
     return block(*impl_,
                  [](Client::Impl& im, std::string name) -> asio::awaitable<Result<CommissionRate>> {
                      auto body = co_await im.signed_request(
-                         detail::http::verb::get, "/fapi/v1/commissionRate", "symbol=" + name, 20);
+                         net::http::verb::get, "/fapi/v1/commissionRate", "symbol=" + name, 20);
                      if (!body) co_return body.error();
                      co_return parse_root_object(
                          *body, "commissionRate", [](ondemand::object o) -> Result<CommissionRate> {
@@ -5526,4 +5846,264 @@ Result<CommissionRate> Client::get_commission_rate_rest_api(std::string_view sym
                  }(*impl_, *sym));
 }
 
+// =============================================================================================
+// Printing: std::cout << x for the public types (see binance/binance.hpp)
+// =============================================================================================
+
+namespace detail {
+
+long& print_depth(std::ostream& os) {
+    static const int index = std::ios_base::xalloc();
+    return os.iword(index);
+}
+
+void print_newline(std::ostream& os) {
+    os << '\n';
+    for (long d = print_depth(os); d > 0; --d) os << "  ";
+}
+
+}  // namespace detail
+
+namespace {
+
+/// "2026-11-21 18:43:18.271" (UTC); 0 (never set) prints as 0.
+void put_time(std::ostream& os, Timestamp t) {
+    using namespace std::chrono;
+    if (t == Timestamp{}) {
+        os << 0;
+        return;
+    }
+    const auto day = floor<days>(t);
+    const year_month_day ymd{day};
+    const hh_mm_ss hms{t - day};
+    char buf[40];
+    std::snprintf(buf, sizeof buf, "%04d-%02u-%02u %02d:%02d:%02d.%03d",
+                  static_cast<int>(ymd.year()), static_cast<unsigned>(ymd.month()),
+                  static_cast<unsigned>(ymd.day()), static_cast<int>(hms.hours().count()),
+                  static_cast<int>(hms.minutes().count()), static_cast<int>(hms.seconds().count()),
+                  static_cast<int>(hms.subseconds().count()));
+    os << buf;
+}
+
+void put(std::ostream& os, const std::string& v) { os << '"' << v << '"'; }
+void put(std::ostream& os, bool v) { os << (v ? "true" : "false"); }
+void put(std::ostream& os, Timestamp v) { put_time(os, v); }
+template <class T>
+void put(std::ostream& os, const T& v);
+template <class T>
+void put(std::ostream& os, const std::optional<T>& v) {
+    if (!v) {
+        os << "none";
+        return;
+    }
+    put(os, *v);
+}
+template <class T>
+void put(std::ostream& os, const T& v) {
+    os << v;
+}
+
+/// { name: value, ... }, one field per line.
+class Fields {
+public:
+    explicit Fields(std::ostream& os) : os_(os) {
+        os_ << '{';
+        ++detail::print_depth(os_);
+    }
+    ~Fields() {
+        --detail::print_depth(os_);
+        detail::print_newline(os_);
+        os_ << '}';
+    }
+    Fields(const Fields&) = delete;
+    Fields& operator=(const Fields&) = delete;
+
+    template <class V>
+    Fields& operator()(std::string_view name, const V& v) {
+        if (any_) os_ << ',';
+        any_ = true;
+        detail::print_newline(os_);
+        os_ << name << ": ";
+        put(os_, v);
+        return *this;
+    }
+
+private:
+    std::ostream& os_;
+    bool any_ = false;
+};
+
+}  // namespace
+
+std::ostream& operator<<(std::ostream& os, Market v) { return os << to_string(v); }
+std::ostream& operator<<(std::ostream& os, Side v) { return os << to_string(v); }
+std::ostream& operator<<(std::ostream& os, PositionSide v) { return os << to_string(v); }
+std::ostream& operator<<(std::ostream& os, TimeInForce v) { return os << to_string(v); }
+std::ostream& operator<<(std::ostream& os, OrderStatus v) { return os << to_string(v); }
+std::ostream& operator<<(std::ostream& os, Interval v) { return os << to_string(v); }
+
+std::ostream& operator<<(std::ostream& os, OrderType v) {
+    switch (v) {
+        case OrderType::Market: return os << "MARKET";
+        case OrderType::Limit: return os << "LIMIT";
+        case OrderType::LimitMaker: return os << "LIMIT_MAKER";
+        case OrderType::StopMarket: return os << "STOP_MARKET";
+        case OrderType::StopLimit: return os << "STOP_LIMIT";
+        case OrderType::TakeProfitMarket: return os << "TAKE_PROFIT_MARKET";
+        case OrderType::TakeProfitLimit: return os << "TAKE_PROFIT_LIMIT";
+        case OrderType::TrailingStopMarket: return os << "TRAILING_STOP_MARKET";
+    }
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, MarginType v) {
+    return os << (v == MarginType::Cross ? "CROSS" : "ISOLATED");
+}
+
+std::ostream& operator<<(std::ostream& os, WorkingType v) {
+    return os << (v == WorkingType::MarkPrice ? "MARK_PRICE" : "CONTRACT_PRICE");
+}
+
+std::ostream& operator<<(std::ostream& os, const Instrument& v) {
+    Fields(os)("market", v.market)("symbol", v.symbol)("base_asset", v.base_asset)(
+        "quote_asset", v.quote_asset)("trading", v.trading)("contract_type", v.contract_type)(
+        "tick_size", v.tick_size)("min_price", v.min_price)("max_price", v.max_price)(
+        "step_size", v.step_size)("min_qty", v.min_qty)("max_qty", v.max_qty)(
+        "market_step_size", v.market_step_size)("market_min_qty", v.market_min_qty)(
+        "market_max_qty", v.market_max_qty)("min_notional", v.min_notional)(
+        "max_num_orders", v.max_num_orders)("max_num_algo_orders", v.max_num_algo_orders);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Candle& v) {
+    Fields(os)("open_time", v.open_time)("close_time", v.close_time)("open", v.open)(
+        "high", v.high)("low", v.low)("close", v.close)("volume", v.volume)(
+        "quote_volume", v.quote_volume)("taker_buy_volume", v.taker_buy_volume)(
+        "taker_buy_quote_volume", v.taker_buy_quote_volume)("trades", v.trades)("closed", v.closed);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Trade& v) {
+    Fields(os)("symbol", v.symbol)("id", v.id)("price", v.price)("qty", v.qty)("time", v.time)(
+        "buyer_is_maker", v.buyer_is_maker);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const BookTicker& v) {
+    Fields(os)("symbol", v.symbol)("bid_price", v.bid_price)("bid_qty", v.bid_qty)(
+        "ask_price", v.ask_price)("ask_qty", v.ask_qty)("update_id", v.update_id)("time", v.time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Ticker24h& v) {
+    Fields(os)("symbol", v.symbol)("last_price", v.last_price)("open_price", v.open_price)(
+        "high_price", v.high_price)("low_price", v.low_price)("volume", v.volume)(
+        "quote_volume", v.quote_volume)("price_change", v.price_change)(
+        "price_change_percent", v.price_change_percent)("trade_count", v.trade_count)(
+        "open_time", v.open_time)("close_time", v.close_time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const MarkPrice& v) {
+    Fields(os)("symbol", v.symbol)("mark_price", v.mark_price)("index_price", v.index_price)(
+        "funding_rate", v.funding_rate)("next_funding_time", v.next_funding_time)("time", v.time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const PriceLevel& v) {
+    return os << "{price: " << v.price << ", qty: " << v.qty << "}";  // short: books are long
+}
+
+std::ostream& operator<<(std::ostream& os, const OrderBook& v) {
+    Fields(os)("symbol", v.symbol)("bids", v.bids)("asks", v.asks)(
+        "last_update_id", v.last_update_id)("time", v.time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Order& v) {
+    Fields(os)("market", v.market)("symbol", v.symbol)("id", v.id)(
+        "client_order_id", v.client_order_id)("is_algo", v.is_algo)(
+        "triggered_order_id", v.triggered_order_id)("side", v.side)(
+        "position_side", v.position_side)("type", v.type)("time_in_force", v.time_in_force)(
+        "status", v.status)("price", v.price)("stop_price", v.stop_price)("avg_price", v.avg_price)(
+        "qty", v.qty)("filled_qty", v.filled_qty)("filled_quote_qty", v.filled_quote_qty)(
+        "activation_price", v.activation_price)("callback_rate", v.callback_rate)(
+        "reduce_only", v.reduce_only)("close_position", v.close_position)(
+        "working_type", v.working_type)("create_time", v.create_time)("update_time", v.update_time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Position& v) {
+    Fields(os)("symbol", v.symbol)("side", v.side)("amount", v.amount)(
+        "entry_price", v.entry_price)("break_even_price", v.break_even_price)(
+        "unrealized_pnl", v.unrealized_pnl)("margin_type", v.margin_type)(
+        "isolated_wallet", v.isolated_wallet)("leverage", v.leverage)("update_time", v.update_time);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Balance& v) {
+    Fields(os)("asset", v.asset)("total", v.total)("available", v.available)("locked", v.locked);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const CommissionRate& v) {
+    Fields(os)("symbol", v.symbol)("maker", v.maker)("taker", v.taker);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const OrderRequest& v) {
+    Fields(os)("symbol", v.symbol)("side", v.side)("type", v.type)("qty", v.qty)("price", v.price)(
+        "stop_price", v.stop_price)("time_in_force", v.time_in_force)("good_till", v.good_till)(
+        "client_order_id", v.client_order_id)("position_side", v.position_side)(
+        "reduce_only", v.reduce_only)("close_position", v.close_position)(
+        "working_type", v.working_type)("price_protect", v.price_protect)(
+        "activation_price", v.activation_price)("callback_rate", v.callback_rate)("quote_qty",
+                                                                                  v.quote_qty);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const OrderRef& v) {
+    Fields(os)("symbol", v.symbol)("order_id", v.order_id)("client_order_id", v.client_order_id)(
+        "is_algo", v.is_algo);
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const AmendRequest& v) {
+    Fields(os)("symbol", v.symbol)("order_id", v.order_id)("client_order_id", v.client_order_id)(
+        "side", v.side)("qty", v.qty)("price", v.price);
+    return os;
+}
+
+namespace detail {
+void print_error(std::ostream& os, const Error& v) {
+    Fields(os)("code", v.code)("message", v.message)("exchange_code", v.exchange_code);
+}
+}  // namespace detail
+
 }  // namespace binance
+
+namespace net {
+
+std::ostream& operator<<(std::ostream& os, ErrorCode v) {
+    switch (v) {
+        case ErrorCode::Network: return os << "Network";
+        case ErrorCode::Timeout: return os << "Timeout";
+        case ErrorCode::Exchange: return os << "Exchange";
+        case ErrorCode::RateLimited: return os << "RateLimited";
+        case ErrorCode::IpBanned: return os << "IpBanned";
+        case ErrorCode::InvalidArgument: return os << "InvalidArgument";
+        case ErrorCode::NotFound: return os << "NotFound";
+        case ErrorCode::NotSubscribed: return os << "NotSubscribed";
+        case ErrorCode::Parse: return os << "Parse";
+        case ErrorCode::Cancelled: return os << "Cancelled";
+        case ErrorCode::Internal: return os << "Internal";
+    }
+    return os;
+}
+
+std::ostream& operator<<(std::ostream& os, const Error& v) {
+    binance::detail::print_error(os, v);
+    return os;
+}
+
+}  // namespace net

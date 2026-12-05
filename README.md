@@ -81,7 +81,7 @@ Then fetch the connector and link `binance::connector` (your code is compiled as
 include(FetchContent)
 FetchContent_Declare(binance_connector
     GIT_REPOSITORY https://github.com/dohyunkjuly/binance-connector-cpp.git
-    GIT_TAG v0.1.0)
+    GIT_TAG v0.2.0)
 FetchContent_MakeAvailable(binance_connector)
 
 target_link_libraries(my_bot PRIVATE binance::connector)

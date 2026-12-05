@@ -774,7 +774,8 @@ protected:
         cfg.logger = logger;
         client = std::make_unique<Client>(cfg);
         ASSERT_TRUE(client->cancel_all_orders(S, "BTCUSDT").ok());
-        ASSERT_TRUE(client->load_instruments(S).ok());
+        auto loaded = client->load_instruments(S);
+        ASSERT_TRUE(loaded.ok()) << loaded.error().message;
         auto ticker = client->get_book_ticker_rest_api(S, "BTCUSDT");
         ASSERT_TRUE(ticker.ok()) << ticker.error().message;
         bid = ticker->bid_price;
@@ -810,7 +811,7 @@ TEST_F(LiveSpotTrading, PlaceAndCancelOverWebSocketAndRest) {
             ASSERT_TRUE(
                 eventually([&] { return logger->count("spot trading session connected"); }));
         }
-        auto placed = client->create_order(S, spot_limit(far.to_string(), "0.0002"));
+        auto placed = client->create_order(S, spot_limit(far.to_string(), "0.0005"));
         ASSERT_TRUE(placed.ok()) << placed.error().message;
         EXPECT_EQ(placed->market, Market::Spot);
         EXPECT_EQ(placed->status, OrderStatus::New);
@@ -834,7 +835,7 @@ TEST_F(LiveSpotTrading, PlaceAndCancelOverWebSocketAndRest) {
 
     // The *_rest_api twins never use the WebSocket API.
     const int over_ws = logger->count("over the WebSocket API");
-    auto placed = client->create_order_rest_api(S, spot_limit(far.to_string(), "0.0002"));
+    auto placed = client->create_order_rest_api(S, spot_limit(far.to_string(), "0.0005"));
     ASSERT_TRUE(placed.ok()) << placed.error().message;
     auto cancelled =
         client->cancel_order_rest_api(S, {"BTCUSDT", std::nullopt, placed->client_order_id});
@@ -880,11 +881,11 @@ TEST_F(LiveSpotTrading, StopOrderValidationAndCancelAll) {
     ASSERT_TRUE(placed.ok()) << placed.error().message;
     EXPECT_EQ(placed->type, OrderType::StopLimit);
     EXPECT_EQ(placed->stop_price, *stop.stop_price);
-    ASSERT_TRUE(client->create_order(S, spot_limit(far.to_string(), "0.0002")).ok());
+    ASSERT_TRUE(client->create_order(S, spot_limit(far.to_string(), "0.0005")).ok());
     EXPECT_EQ(client->get_open_orders_rest_api(S, "BTCUSDT")->size(), 2u);
 
     // Off the tick size: refused locally, nothing sent.
-    auto off_tick = client->create_order(S, spot_limit((far + d("0.005")).to_string(), "0.0002"));
+    auto off_tick = client->create_order(S, spot_limit((far + d("0.005")).to_string(), "0.0005"));
     ASSERT_FALSE(off_tick.ok());
     EXPECT_EQ(off_tick.error().code, ErrorCode::InvalidArgument);
 

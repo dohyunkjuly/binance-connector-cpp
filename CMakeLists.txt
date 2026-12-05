@@ -1,7 +1,7 @@
 cmake_minimum_required(VERSION 3.25)
 
 project(binance_connector
-    VERSION 0.1.0
+    VERSION 0.2.0
     DESCRIPTION "Binance spot and USD-M futures connector"
     LANGUAGES CXX)
 
@@ -36,9 +36,7 @@ add_library(binance_connector
     src/client.cpp
     src/decimal.cpp
     src/http.cpp
-    src/print.cpp
     src/websocket.cpp
-    src/version.cpp
 )
 add_library(binance::connector ALIAS binance_connector)
 
@@ -48,6 +46,9 @@ target_compile_features(binance_connector PUBLIC cxx_std_20)
 target_include_directories(binance_connector
     PUBLIC  ${CMAKE_CURRENT_SOURCE_DIR}/include
     PRIVATE ${CMAKE_CURRENT_SOURCE_DIR}/src
+            # src/http.hpp and src/websocket.hpp include "result.hpp" without a directory, so
+            # that they do not name this library.
+            ${CMAKE_CURRENT_SOURCE_DIR}/include/binance
 )
 
 target_link_libraries(binance_connector

@@ -18,7 +18,10 @@ target_link_libraries(binance_unit_tests PRIVATE
 )
 
 # Unit tests may reach into src/ to test internal components.
-target_include_directories(binance_unit_tests PRIVATE ${PROJECT_SOURCE_DIR}/src)
+target_include_directories(binance_unit_tests PRIVATE
+    ${PROJECT_SOURCE_DIR}/src
+    ${PROJECT_SOURCE_DIR}/include/binance  # for "result.hpp", as included by src/http.hpp
+)
 
 # MSVC: the Boost.Asio-heavy tests exceed the default number of sections in one object file.
 if(MSVC)

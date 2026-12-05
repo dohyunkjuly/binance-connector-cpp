@@ -1,5 +1,7 @@
 #include "websocket.hpp"
 
+#include <binance/types.hpp>
+
 #include <gtest/gtest.h>
 
 #include <boost/asio/as_tuple.hpp>
@@ -20,12 +22,12 @@
 
 #include <charconv>
 #include <cstdlib>
+#include <iostream>
 #include <optional>
 #include <string>
 #include <vector>
 
-using namespace binance;
-using namespace binance::detail;
+using namespace net;
 using namespace std::chrono_literals;
 
 namespace beast = boost::beast;
@@ -148,20 +150,54 @@ asio::awaitable<void> sleep_for(ServerWs& ws, std::chrono::milliseconds d) {
     co_await t.async_wait(kAwait);
 }
 
-std::uint64_t id_of(const std::string& msg) {
-    const auto pos = msg.find("\"id\":");
+// --- A made-up text protocol, so nothing here depends on a real server's message format --------
+//   subscribe:   "SUB <id> a,b"     unsubscribe: "UNSUB <id> a,b"
+//   answers:     "OK <id>"  "ERR <id> <text>"  "TOPIC-OK <topic>"  "TOPIC-ERR <topic>"  "NO"
+//   "PONG" is ignored; everything else is data.
+
+std::uint64_t id_of(std::string_view msg) {
+    const auto pos = msg.find(' ');
     std::uint64_t id = 0;
-    if (pos != std::string::npos) {
-        std::from_chars(msg.data() + pos + 5, msg.data() + msg.size(), id);
+    if (pos != std::string_view::npos) {
+        std::from_chars(msg.data() + pos + 1, msg.data() + msg.size(), id);
     }
     return id;
 }
 
-std::string ack(const std::string& request) {
-    return R"({"result":null,"id":)" + std::to_string(id_of(request)) + "}";
+std::string ack(const std::string& request) { return "OK " + std::to_string(id_of(request)); }
+
+WsProtocol test_protocol() {
+    WsProtocol p;
+    p.encode = [](bool subscribe, const std::vector<std::string>& topics, std::uint64_t id) {
+        std::string msg = (subscribe ? "SUB " : "UNSUB ") + std::to_string(id) + " ";
+        for (std::size_t i = 0; i < topics.size(); ++i) msg += (i ? "," : "") + topics[i];
+        return msg;
+    };
+    p.classify = [](std::string_view msg, WsAck& ack) {
+        const Error refused{ErrorCode::Exchange, "refused", 7};
+        if (msg == "PONG") return WsMessageKind::Ignore;
+        if (msg.starts_with("OK ")) {
+            ack.id = id_of(msg);
+        } else if (msg.starts_with("ERR ")) {
+            ack.id = id_of(msg);
+            ack.result = Error{ErrorCode::Exchange, std::string(msg.substr(msg.rfind(' ') + 1)), 2};
+        } else if (msg.starts_with("TOPIC-OK ")) {
+            ack.topics = {std::string(msg.substr(9))};
+        } else if (msg.starts_with("TOPIC-ERR ")) {
+            ack.topics = {std::string(msg.substr(10))};
+            ack.result = refused;
+        } else if (msg == "NO") {
+            ack.result = refused;
+        } else {
+            return WsMessageKind::Data;
+        }
+        return WsMessageKind::Ack;
+    };
+    p.valid_topic = [](std::string_view t) { return t.find(' ') == std::string_view::npos; };
+    return p;
 }
 
-/// Acks every SUBSCRIBE/UNSUBSCRIBE until the client goes away; records what it received.
+/// Acks every SUB/UNSUB until the client goes away; records what it received.
 asio::awaitable<void> ack_everything(ServerWs& ws, std::vector<std::string>* received = nullptr) {
     while (auto msg = co_await read_text(ws)) {
         if (received) received->push_back(*msg);
@@ -174,7 +210,6 @@ WsOptions fast_options() {
     o.connect_timeout = 2s;
     o.backoff_initial = 10ms;
     o.backoff_max = 50ms;
-    o.max_messages_per_second = 0;
     return o;
 }
 
@@ -191,100 +226,10 @@ struct StateLog {
 
 }  // namespace
 
-// --- WsStream --------------------------------------------------------------------------------
+// --- WsConnection ----------------------------------------------------------------------------
 
-TEST(WsStream, SubscribeDataAndUnsubscribe) {
-    asio::io_context io;
-    std::vector<std::string> server_got;
-    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
-        auto sub = co_await read_text(ws);
-        if (!sub) co_return;
-        server_got.push_back(*sub);
-        co_await write_text(ws, ack(*sub));
-        co_await write_text(ws, R"({"stream":"btcusdt@aggTrade","data":{"p":"1.5"}})");
-        co_await ack_everything(ws, &server_got);
-    });
-
-    StateLog log;
-    std::vector<std::string> messages;
-    std::optional<Result<void>> sub_done, unsub_done;
-    std::shared_ptr<WsStream> stream;
-    stream = WsStream::create(
-        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(),
-        [&](std::string_view m) {
-            messages.emplace_back(m);
-            stream->unsubscribe({"btcusdt@aggTrade"}, [&](Result<void> r) {
-                unsub_done = r;
-                stream->stop();
-                server.stop();
-            });
-        },
-        log.handler());
-
-    stream->subscribe({"btcusdt@aggTrade", "btcusdt@aggTrade"},  // duplicate collapses
-                      [&](Result<void> r) { sub_done = r; });
-    stream->start();
-    io.run_for(5s);
-
-    ASSERT_TRUE(sub_done.has_value());
-    EXPECT_TRUE(sub_done->ok());
-    ASSERT_TRUE(unsub_done.has_value());
-    EXPECT_TRUE(unsub_done->ok());
-    ASSERT_EQ(messages.size(), 1u);  // acks are not forwarded
-    EXPECT_EQ(messages[0], R"({"stream":"btcusdt@aggTrade","data":{"p":"1.5"}})");
-    ASSERT_EQ(server_got.size(), 2u);
-    EXPECT_EQ(server_got[0], R"({"method":"SUBSCRIBE","params":["btcusdt@aggTrade"],"id":1})");
-    EXPECT_EQ(server_got[1], R"({"method":"UNSUBSCRIBE","params":["btcusdt@aggTrade"],"id":2})");
-    EXPECT_EQ(stream->stream_count(), 0u);
-    EXPECT_EQ(log.states, (std::vector{WsState::Open, WsState::Stopped}));
-}
-
-TEST(WsStream, ReconnectRestoresConfirmedSubscriptions) {
-    asio::io_context io;
-    std::vector<std::string> second_conn_got;
-    std::shared_ptr<WsStream> stream;
-    TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
-        if (index == 0) {
-            auto sub = co_await read_text(ws);
-            co_await write_text(ws, ack(*sub));
-            stream->subscribe({"b@trade"});  // sent while connected...
-            auto sub2 = co_await read_text(ws);
-            co_await write_text(ws, ack(*sub2));
-            co_return;  // ...then the connection drops
-        }
-        auto restore = co_await read_text(ws);
-        second_conn_got.push_back(*restore);
-        co_await write_text(ws, ack(*restore));
-        co_await write_text(ws, R"({"stream":"a@trade","data":{}})");
-        co_await ack_everything(ws);
-    });
-
-    StateLog log;
-    int messages = 0;
-    stream = WsStream::create(
-        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(),
-        [&](std::string_view) {
-            ++messages;
-            stream->stop();
-            server.stop();
-        },
-        log.handler());
-    stream->subscribe({"a@trade"});
-    stream->start();
-    io.run_for(5s);
-
-    EXPECT_EQ(messages, 1);
-    EXPECT_EQ(stream->connections_opened(), 2u);
-    ASSERT_EQ(second_conn_got.size(), 1u);
-    EXPECT_EQ(second_conn_got[0],
-              R"({"method":"SUBSCRIBE","params":["a@trade","b@trade"],"id":3})");
-    EXPECT_EQ(log.states,
-              (std::vector{WsState::Open, WsState::Connecting, WsState::Open, WsState::Stopped}));
-}
-
-TEST(WsStream, RawModeForwardsEverythingAndSendsOnlyWhatItIsTold) {
-    // Raw mode (spot user data via the WebSocket API): every message reaches on_message, also
-    // {"id":...} answers; nothing is sent on its own, not even after a reconnect.
+TEST(WsConnection, ForwardsEverythingAndSendsOnlyWhatItIsTold) {
+    // Every message reaches on_message; nothing is sent on its own, not even after a reconnect.
     asio::io_context io;
     std::vector<std::vector<std::string>> server_got(2);
     TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
@@ -292,131 +237,81 @@ TEST(WsStream, RawModeForwardsEverythingAndSendsOnlyWhatItIsTold) {
         auto msg = co_await read_text(ws);
         if (!msg) co_return;
         server_got[index].push_back(*msg);
-        co_await write_text(ws, R"({"id":"uds","status":200,"result":{"subscriptionId":0}})");
-        co_await write_text(ws, R"({"subscriptionId":0,"event":{"e":"outboundAccountPosition"}})");
+        co_await write_text(ws, "OK 1");
+        co_await write_text(ws, "some data");
         if (index == 0) co_return;  // drop the first connection
         while (auto more = co_await read_text(ws)) server_got[index].push_back(*more);
     });
 
-    WsOptions opts = fast_options();
-    opts.raw = true;
     std::vector<std::string> messages;
     StateLog log;
-    std::shared_ptr<WsStream> stream;
+    std::shared_ptr<WsConnection> conn;
     int opens = 0;
-    stream = WsStream::create(
-        io.get_executor(), server.client_tls(), server.endpoint(), opts,
+    conn = WsConnection::create(
+        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(),
         [&](std::string_view m) {
             messages.emplace_back(m);
             if (messages.size() == 4) {
-                stream->stop();
+                conn->stop();
                 server.stop();
             }
         },
         [&](WsState st, const std::string& reason) {
             log.handler()(st, reason);
-            if (st == WsState::Open) stream->send("subscribe #" + std::to_string(++opens));
+            if (st == WsState::Open) conn->send("hello #" + std::to_string(++opens));
         });
-    stream->send("before start");  // not connected: dropped
-    stream->start();
+    conn->send("before start");  // not connected: dropped
+    conn->start();
     io.run_for(5s);
 
     ASSERT_EQ(messages.size(), 4u);
-    EXPECT_EQ(messages[0], R"({"id":"uds","status":200,"result":{"subscriptionId":0}})");
-    EXPECT_EQ(messages[1], R"({"subscriptionId":0,"event":{"e":"outboundAccountPosition"}})");
+    EXPECT_EQ(messages[0], "OK 1");
+    EXPECT_EQ(messages[1], "some data");
     EXPECT_EQ(messages[2], messages[0]);
-    EXPECT_EQ(server_got[0], std::vector<std::string>{"subscribe #1"});
-    EXPECT_EQ(server_got[1], std::vector<std::string>{"subscribe #2"});
-    EXPECT_EQ(stream->connections_opened(), 2u);
+    EXPECT_EQ(server_got[0], std::vector<std::string>{"hello #1"});
+    EXPECT_EQ(server_got[1], std::vector<std::string>{"hello #2"});
+    EXPECT_EQ(conn->connections_opened(), 2u);
+    EXPECT_EQ(log.states,
+              (std::vector{WsState::Open, WsState::Connecting, WsState::Open, WsState::Stopped}));
 }
 
-TEST(WsStream, RejectedSubscriptionIsReportedAndForgotten) {
+TEST(WsConnection, SilentConnectionIsReplaced) {
     asio::io_context io;
-    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
-        auto sub = co_await read_text(ws);
-        co_await write_text(ws,
-                            R"({"error":{"code":2,"msg":"Invalid request: unknown stream"},"id":)" +
-                                std::to_string(id_of(*sub)) + "}");
-        co_await ack_everything(ws);
-    });
-
-    std::optional<Result<void>> done;
-    std::shared_ptr<WsStream> stream = WsStream::create(io.get_executor(), server.client_tls(),
-                                                        server.endpoint(), fast_options(), {}, {});
-    stream->subscribe({"nope@nothing"}, [&](Result<void> r) {
-        done = r;
-        stream->stop();
-        server.stop();
-    });
-    stream->start();
-    io.run_for(5s);
-
-    ASSERT_TRUE(done.has_value());
-    ASSERT_FALSE(done->ok());
-    EXPECT_EQ(done->error().code, ErrorCode::Exchange);
-    EXPECT_EQ(done->error().exchange_code, 2);
-    EXPECT_EQ(done->error().message, "Invalid request: unknown stream");
-    EXPECT_EQ(stream->stream_count(), 0u);
-}
-
-TEST(WsStream, LocalValidation) {
-    asio::io_context io;
-    auto opts = fast_options();
-    opts.max_streams = 2;
-    ssl::context tls(ssl::context::tls_client);
-    auto stream = WsStream::create(io.get_executor(), tls, {"localhost", "1", "/"}, opts, {}, {});
-
-    std::vector<Result<void>> results;
-    auto collect = [&](Result<void> r) { results.push_back(std::move(r)); };
-    stream->subscribe({"bad name"}, collect);
-    stream->subscribe({"a@trade", "b@trade", "c@trade"}, collect);
-    stream->stop();
-    stream->subscribe({"a@trade"}, collect);
-    io.run_for(1s);
-
-    ASSERT_EQ(results.size(), 3u);
-    EXPECT_EQ(results[0].error().code, ErrorCode::InvalidArgument);
-    EXPECT_EQ(results[1].error().code, ErrorCode::InvalidArgument);
-    EXPECT_EQ(results[2].error().code, ErrorCode::Cancelled);
-}
-
-TEST(WsStream, SilentConnectionIsReplaced) {
-    asio::io_context io;
-    std::shared_ptr<WsStream> stream;
+    std::shared_ptr<WsConnection> conn;
     TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
         if (index == 0) {
             co_await sleep_for(ws, 1500ms);  // not reading: no pongs, no data
             co_return;
         }
-        co_await write_text(ws, R"({"e":"hello"})");
+        co_await write_text(ws, "hello");
         co_await ack_everything(ws);
     });
 
     StateLog log;
     auto opts = fast_options();
     opts.idle_timeout = 400ms;
-    stream = WsStream::create(
+    conn = WsConnection::create(
         io.get_executor(), server.client_tls(), server.endpoint("/ws/key"), opts,
         [&](std::string_view) {
-            stream->stop();
+            conn->stop();
             server.stop();
         },
         log.handler());
-    stream->start();
+    conn->start();
     io.run_for(5s);
 
-    EXPECT_EQ(stream->connections_opened(), 2u);
+    EXPECT_EQ(conn->connections_opened(), 2u);
     ASSERT_GE(log.states.size(), 2u);
     EXPECT_EQ(log.states[1], WsState::Connecting);
     EXPECT_NE(log.reasons[1].find("idle"), std::string::npos) << log.reasons[1];
 }
 
-TEST(WsStream, MaxLifetimeReconnects) {
+TEST(WsConnection, MaxLifetimeReconnects) {
     asio::io_context io;
-    std::shared_ptr<WsStream> stream;
+    std::shared_ptr<WsConnection> conn;
     TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
         if (index == 1) {
-            stream->stop();
+            conn->stop();
             server.stop();
         }
         co_await ack_everything(ws);
@@ -426,10 +321,10 @@ TEST(WsStream, MaxLifetimeReconnects) {
     auto opts = fast_options();
     opts.max_lifetime = 200ms;
     opts.backoff_initial = 5s;  // planned reconnects must not wait for the backoff
-    stream = WsStream::create(io.get_executor(), server.client_tls(), server.endpoint(), opts, {},
-                              log.handler());
+    conn = WsConnection::create(io.get_executor(), server.client_tls(), server.endpoint(), opts, {},
+                                log.handler());
     const auto t0 = std::chrono::steady_clock::now();
-    stream->start();
+    conn->start();
     io.run_for(5s);
 
     EXPECT_LT(std::chrono::steady_clock::now() - t0, 2s);
@@ -438,144 +333,478 @@ TEST(WsStream, MaxLifetimeReconnects) {
     EXPECT_EQ(log.reasons[1], "reconnecting (planned)");
 }
 
-// --- WsApi -----------------------------------------------------------------------------------
+TEST(WsConnection, NoLifetimeLimitByDefault) {
+    asio::io_context io;
+    TestServer server(
+        io, [&](ServerWs& ws, int) -> asio::awaitable<void> { co_await ack_everything(ws); });
+    auto conn = WsConnection::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                     fast_options(), {}, {});
+    conn->start();
+    io.run_for(400ms);
+    EXPECT_EQ(server.connections(), 1);
+    conn->stop();
+    server.stop();
+    io.run_for(1s);
+}
+
+TEST(WsConnection, HeartbeatTextIsSentWhileConnected) {
+    asio::io_context io;
+    std::vector<std::string> server_got;
+    std::shared_ptr<WsConnection> conn;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        while (auto msg = co_await read_text(ws)) {
+            server_got.push_back(*msg);
+            co_await write_text(ws, "PONG");
+        }
+    });
+
+    int pongs = 0;
+    auto opts = fast_options();
+    opts.heartbeat_text = "PING";
+    opts.heartbeat_interval = 50ms;
+    conn = WsConnection::create(io.get_executor(), server.client_tls(), server.endpoint(), opts,
+                                [&](std::string_view m) {
+                                    EXPECT_EQ(m, "PONG");
+                                    if (++pongs == 3) {
+                                        conn->stop();
+                                        server.stop();
+                                    }
+                                },
+                                {});
+    conn->start();
+    io.run_for(5s);
+
+    EXPECT_EQ(pongs, 3);
+    ASSERT_GE(server_got.size(), 3u);
+    for (const auto& m : server_got) EXPECT_EQ(m, "PING");
+}
+
+// --- WsSubscriptions -------------------------------------------------------------------------
+
+TEST(WsSubscriptions, SubscribeDataAndUnsubscribe) {
+    asio::io_context io;
+    std::vector<std::string> server_got;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        auto sub = co_await read_text(ws);
+        if (!sub) co_return;
+        server_got.push_back(*sub);
+        co_await write_text(ws, ack(*sub));
+        co_await write_text(ws, "PONG");  // ignored by the protocol
+        co_await write_text(ws, "trade a 1.5");
+        co_await ack_everything(ws, &server_got);
+    });
+
+    StateLog log;
+    std::vector<std::string> messages;
+    std::optional<Result<void>> sub_done, unsub_done;
+    std::shared_ptr<WsSubscriptions> subs;
+    subs = WsSubscriptions::create(
+        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(), test_protocol(),
+        [&](std::string_view m) {
+            messages.emplace_back(m);
+            subs->unsubscribe({"a"}, [&](Result<void> r) {
+                unsub_done = r;
+                subs->stop();
+                server.stop();
+            });
+        },
+        log.handler());
+
+    subs->subscribe({"a", "a"},  // duplicate collapses
+                    [&](Result<void> r) { sub_done = r; });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(sub_done.has_value());
+    EXPECT_TRUE(sub_done->ok());
+    ASSERT_TRUE(unsub_done.has_value());
+    EXPECT_TRUE(unsub_done->ok());
+    ASSERT_EQ(messages.size(), 1u);  // acks and ignored messages are not forwarded
+    EXPECT_EQ(messages[0], "trade a 1.5");
+    ASSERT_EQ(server_got.size(), 2u);
+    EXPECT_EQ(server_got[0], "SUB 1 a");
+    EXPECT_EQ(server_got[1], "UNSUB 2 a");
+    EXPECT_EQ(subs->topic_count(), 0u);
+    EXPECT_EQ(log.states, (std::vector{WsState::Open, WsState::Stopped}));
+}
+
+TEST(WsSubscriptions, ReconnectRestoresConfirmedSubscriptions) {
+    asio::io_context io;
+    std::vector<std::string> second_conn_got;
+    std::shared_ptr<WsSubscriptions> subs;
+    TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
+        if (index == 0) {
+            auto sub = co_await read_text(ws);
+            co_await write_text(ws, ack(*sub));
+            subs->subscribe({"b"});  // sent while connected...
+            auto sub2 = co_await read_text(ws);
+            co_await write_text(ws, ack(*sub2));
+            co_return;  // ...then the connection drops
+        }
+        auto restore = co_await read_text(ws);
+        second_conn_got.push_back(*restore);
+        co_await write_text(ws, ack(*restore));
+        co_await write_text(ws, "data");
+        co_await ack_everything(ws);
+    });
+
+    StateLog log;
+    int messages = 0;
+    subs = WsSubscriptions::create(
+        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(), test_protocol(),
+        [&](std::string_view) {
+            ++messages;
+            subs->stop();
+            server.stop();
+        },
+        log.handler());
+    subs->subscribe({"a"});
+    subs->start();
+    io.run_for(5s);
+
+    EXPECT_EQ(messages, 1);
+    EXPECT_EQ(subs->connections_opened(), 2u);
+    ASSERT_EQ(second_conn_got.size(), 1u);
+    EXPECT_EQ(second_conn_got[0], "SUB 3 a,b");
+    EXPECT_EQ(log.states,
+              (std::vector{WsState::Open, WsState::Connecting, WsState::Open, WsState::Stopped}));
+}
+
+TEST(WsSubscriptions, UnansweredSubscribeIsRetriedAfterReconnect) {
+    asio::io_context io;
+    std::vector<std::string> second_conn_got;
+    TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
+        if (index == 0) {
+            co_await read_text(ws);  // take the subscribe, then drop the connection
+            co_return;
+        }
+        co_await ack_everything(ws, &second_conn_got);
+    });
+
+    std::optional<Result<void>> done;
+    std::shared_ptr<WsSubscriptions> subs =
+        WsSubscriptions::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                fast_options(), test_protocol(), {}, {});
+    subs->subscribe({"a"}, [&](Result<void> r) {
+        done = r;
+        subs->stop();
+        server.stop();
+    });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->ok());
+    EXPECT_EQ(second_conn_got, std::vector<std::string>{"SUB 2 a"});
+    EXPECT_EQ(subs->topic_count(), 1u);
+}
+
+TEST(WsSubscriptions, RejectedSubscriptionIsReportedAndForgotten) {
+    asio::io_context io;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        auto sub = co_await read_text(ws);
+        co_await write_text(ws, "ERR " + std::to_string(id_of(*sub)) + " unknown-topic");
+        co_await ack_everything(ws);
+    });
+
+    std::optional<Result<void>> done;
+    std::shared_ptr<WsSubscriptions> subs =
+        WsSubscriptions::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                fast_options(), test_protocol(), {}, {});
+    subs->subscribe({"nope"}, [&](Result<void> r) {
+        done = r;
+        subs->stop();
+        server.stop();
+    });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(done.has_value());
+    ASSERT_FALSE(done->ok());
+    EXPECT_EQ(done->error().code, ErrorCode::Exchange);
+    EXPECT_EQ(done->error().exchange_code, 2);
+    EXPECT_EQ(done->error().message, "unknown-topic");
+    EXPECT_EQ(subs->topic_count(), 0u);
+}
+
+TEST(WsSubscriptions, LocalValidation) {
+    asio::io_context io;
+    auto protocol = test_protocol();
+    protocol.max_topics = 2;
+    ssl::context tls(ssl::context::tls_client);
+    auto subs = WsSubscriptions::create(io.get_executor(), tls, {"localhost", "1", "/"},
+                                        fast_options(), protocol, {}, {});
+
+    std::vector<Result<void>> results;
+    auto collect = [&](Result<void> r) { results.push_back(std::move(r)); };
+    subs->subscribe({"bad name"}, collect);
+    subs->subscribe({"a", "b", "c"}, collect);
+    subs->stop();
+    subs->subscribe({"a"}, collect);
+    io.run_for(1s);
+
+    ASSERT_EQ(results.size(), 3u);
+    EXPECT_EQ(results[0].error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(results[1].error().code, ErrorCode::InvalidArgument);
+    EXPECT_EQ(results[2].error().code, ErrorCode::Cancelled);
+}
+
+TEST(WsSubscriptions, LongListsAreSplitAndDoneFiresOnce) {
+    asio::io_context io;
+    std::vector<std::string> server_got;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        co_await ack_everything(ws, &server_got);
+    });
+
+    auto protocol = test_protocol();
+    protocol.max_topics_per_message = 2;
+    int done_calls = 0;
+    std::optional<Result<void>> done;
+    std::shared_ptr<WsSubscriptions> subs =
+        WsSubscriptions::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                fast_options(), protocol, {}, {});
+    subs->subscribe({"a", "b", "c", "d", "e"}, [&](Result<void> r) {
+        ++done_calls;
+        done = r;
+        subs->stop();
+        server.stop();
+    });
+    subs->start();
+    io.run_for(5s);
+
+    EXPECT_EQ(done_calls, 1);
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->ok());
+    EXPECT_EQ(server_got, (std::vector<std::string>{"SUB 1 a,b", "SUB 2 c,d", "SUB 3 e"}));
+    EXPECT_EQ(subs->topic_count(), 5u);
+}
+
+TEST(WsSubscriptions, AnswersMatchedByTopic) {
+    // A server that answers per topic, without echoing an id. One topic is refused.
+    asio::io_context io;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        co_await read_text(ws);
+        co_await write_text(ws, "TOPIC-OK a");
+        co_await write_text(ws, "TOPIC-ERR b");
+        co_await write_text(ws, "TOPIC-OK c");
+        co_await ack_everything(ws);
+    });
+
+    std::optional<Result<void>> done;
+    std::shared_ptr<WsSubscriptions> subs =
+        WsSubscriptions::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                fast_options(), test_protocol(), {}, {});
+    subs->subscribe({"a", "b", "c"}, [&](Result<void> r) {
+        done = r;
+        subs->stop();
+        server.stop();
+    });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(done.has_value());  // only after all three were answered
+    ASSERT_FALSE(done->ok());
+    EXPECT_EQ(done->error().exchange_code, 7);
+    EXPECT_EQ(subs->topic_count(), 2u);  // a and c stay, b is forgotten
+}
+
+TEST(WsSubscriptions, AnswerWithoutIdOrTopicSettlesTheOldestRequest) {
+    asio::io_context io;
+    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
+        co_await read_text(ws);
+        co_await read_text(ws);
+        co_await write_text(ws, "NO");
+        co_await write_text(ws, "OK 2");
+        co_await ack_everything(ws);
+    });
+
+    std::optional<Result<void>> first, second;
+    std::shared_ptr<WsSubscriptions> subs =
+        WsSubscriptions::create(io.get_executor(), server.client_tls(), server.endpoint(),
+                                fast_options(), test_protocol(), {}, {});
+    subs->subscribe({"a"}, [&](Result<void> r) { first = r; });
+    subs->subscribe({"b"}, [&](Result<void> r) {
+        second = r;
+        subs->stop();
+        server.stop();
+    });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(first.has_value());
+    EXPECT_FALSE(first->ok());
+    ASSERT_TRUE(second.has_value());
+    EXPECT_TRUE(second->ok());
+    EXPECT_EQ(subs->topic_count(), 1u);
+}
+
+TEST(WsSubscriptions, ServerThatNeverAnswers) {
+    // expects_acks = false: sent counts as confirmed, and is restored after a reconnect.
+    asio::io_context io;
+    std::vector<std::vector<std::string>> server_got(2);
+    TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
+        if (index > 1) co_return;
+        auto msg = co_await read_text(ws);
+        if (!msg) co_return;
+        server_got[index].push_back(*msg);
+        if (index == 0) co_return;  // drop the first connection
+        co_await write_text(ws, "data");
+        while (co_await read_text(ws)) {
+        }
+    });
+
+    auto protocol = test_protocol();
+    protocol.expects_acks = false;
+    StateLog log;
+    std::optional<Result<void>> done;
+    std::shared_ptr<WsSubscriptions> subs;
+    subs = WsSubscriptions::create(
+        io.get_executor(), server.client_tls(), server.endpoint(), fast_options(), protocol,
+        [&](std::string_view) {
+            subs->stop();
+            server.stop();
+        },
+        log.handler());
+    subs->subscribe({"a"}, [&](Result<void> r) { done = r; });
+    subs->start();
+    io.run_for(5s);
+
+    ASSERT_TRUE(done.has_value());
+    EXPECT_TRUE(done->ok());
+    EXPECT_EQ(server_got[0], std::vector<std::string>{"SUB 1 a"});
+    EXPECT_EQ(server_got[1], std::vector<std::string>{"SUB 2 a"});
+    EXPECT_EQ(log.states,
+              (std::vector{WsState::Open, WsState::Connecting, WsState::Open, WsState::Stopped}));
+}
+
+// --- WsRpc -----------------------------------------------------------------------------------
+// Made-up protocol: request "REQ <id> <text>", answer "RES <id> <text>".
 
 namespace {
 
-std::string api_response(const std::string& request, int status, const std::string& result,
-                         int weight_used = 0) {
-    std::string s = R"({"id":)" + std::to_string(id_of(request)) + R"(,"status":)" +
-                    std::to_string(status) + "," + result;
-    if (weight_used) {
-        s += R"(,"rateLimits":[{"rateLimitType":"REQUEST_WEIGHT","interval":"MINUTE",)"
-             R"("intervalNum":1,"limit":2400,"count":)" +
-             std::to_string(weight_used) + "}]";
-    }
-    return s + "}";
+WsRpc::Encoder say(std::string text) {
+    return [text = std::move(text)](std::uint64_t id) {
+        return "REQ " + std::to_string(id) + " " + text;
+    };
 }
 
-const std::string kKey = "ws-fapi.test";
+std::optional<std::uint64_t> read_id(std::string_view msg) {
+    if (!msg.starts_with("RES ")) return std::nullopt;
+    return id_of(msg);
+}
+
+std::string answer(const std::string& request, const std::string& text) {
+    return "RES " + std::to_string(id_of(request)) + " " + text;
+}
 
 }  // namespace
 
-TEST(WsApi, ResponsesAreRoutedById) {
+TEST(WsRpc, ResponsesAreRoutedById) {
     asio::io_context io;
     std::vector<std::string> requests;
     TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
         auto a = co_await read_text(ws);
         auto b = co_await read_text(ws);
         requests = {*a, *b};
-        // Answer out of order.
-        co_await write_text(ws, api_response(*b, 200, R"("result":{"who":"b"})", 77));
-        co_await write_text(ws, api_response(*a, 400, R"("error":{"code":-1121,"msg":"bad"})"));
-        co_await ack_everything(ws);
+        // Answer out of order, with something that is not an answer in between.
+        co_await write_text(ws, answer(*b, "for b"));
+        co_await write_text(ws, "NEWS nobody asked for");
+        co_await write_text(ws, answer(*a, "for a"));
+        while (co_await read_text(ws)) {
+        }
     });
 
-    RateLimiter limiter(1.0);
-    limiter.set_limits(kKey, {{1min, 2400, false}});
-    std::optional<Result<WsApiResponse>> ra, rb;
-    std::shared_ptr<WsApi> api;
+    std::optional<Result<std::string>> ra, rb;
+    std::shared_ptr<WsRpc> rpc;
     auto finish = [&] {
         if (ra && rb) {
-            api->stop();
+            rpc->stop();
             server.stop();
         }
     };
-    api = WsApi::create(io.get_executor(), server.client_tls(), server.endpoint("/ws-fapi/v1"),
-                        fast_options(), limiter, kKey, 2s, [&](WsState s, const std::string&) {
+    rpc = WsRpc::create(io.get_executor(), server.client_tls(), server.endpoint("/rpc"),
+                        fast_options(), 2s, read_id, [&](WsState s, const std::string&) {
                             if (s != WsState::Open) return;
-                            api->request({.method = "order.place",
-                                          .params_json = R"({"symbol":"BTCUSDT"})",
-                                          .is_order = true},
-                                         [&](Result<WsApiResponse> r) {
-                                             ra = r;
-                                             finish();
-                                         });
-                            api->request({.method = "ticker.price", .weight = 2},
-                                         [&](Result<WsApiResponse> r) {
-                                             rb = r;
-                                             finish();
-                                         });
+                            rpc->request(say("first"), [&](Result<std::string> r) {
+                                ra = r;
+                                finish();
+                            });
+                            rpc->request(say("second"), [&](Result<std::string> r) {
+                                rb = r;
+                                finish();
+                            });
                         });
-    api->start();
+    rpc->start();
     io.run_for(5s);
 
-    ASSERT_EQ(requests.size(), 2u);
-    EXPECT_EQ(requests[0], R"({"id":1,"method":"order.place","params":{"symbol":"BTCUSDT"}})");
-    EXPECT_EQ(requests[1], R"({"id":2,"method":"ticker.price"})");
+    EXPECT_EQ(requests, (std::vector<std::string>{"REQ 1 first", "REQ 2 second"}));
     ASSERT_TRUE(ra && ra->ok());
-    EXPECT_EQ((*ra)->status, 400);
-    EXPECT_NE((*ra)->body.find("-1121"), std::string::npos);
+    EXPECT_EQ(**ra, "RES 1 for a");
     ASSERT_TRUE(rb && rb->ok());
-    EXPECT_EQ((*rb)->status, 200);
-    EXPECT_NE((*rb)->body.find(R"("who":"b")"), std::string::npos);
-    EXPECT_EQ(limiter.used(kKey, 1min, false, std::chrono::system_clock::now()), 77);
+    EXPECT_EQ(**rb, "RES 2 for b");
 }
 
-TEST(WsApi, NotConnectedIsNetworkError) {
+TEST(WsRpc, NotConnectedIsNetworkError) {
     asio::io_context io;
     ssl::context tls(ssl::context::tls_client);
-    RateLimiter limiter;
-    auto api = WsApi::create(io.get_executor(), tls, {"localhost", "1", "/"}, fast_options(),
-                             limiter, kKey, 1s, {});
-    std::optional<Result<WsApiResponse>> r;
-    api->request({.method = "order.place"}, [&](Result<WsApiResponse> x) { r = x; });
+    auto rpc = WsRpc::create(io.get_executor(), tls, {"localhost", "1", "/"}, fast_options(), 1s,
+                             read_id, {});
+    std::optional<Result<std::string>> r;
+    rpc->request(say("x"), [&](Result<std::string> x) { r = x; });
     io.run_for(1s);
     ASSERT_TRUE(r.has_value());
     EXPECT_EQ(r->error().code, ErrorCode::Network);
 }
 
-TEST(WsApi, NoAnswerIsTimeout) {
+TEST(WsRpc, NoAnswerIsTimeout) {
     asio::io_context io;
     TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
         while (co_await read_text(ws)) {
         }  // read, never answer
     });
-    RateLimiter limiter;
-    std::optional<Result<WsApiResponse>> r;
-    std::shared_ptr<WsApi> api;
-    api = WsApi::create(io.get_executor(), server.client_tls(), server.endpoint("/"),
-                        fast_options(), limiter, kKey, 200ms, [&](WsState s, const std::string&) {
+    std::optional<Result<std::string>> r;
+    std::shared_ptr<WsRpc> rpc;
+    rpc = WsRpc::create(io.get_executor(), server.client_tls(), server.endpoint("/"),
+                        fast_options(), 200ms, read_id, [&](WsState s, const std::string&) {
                             if (s != WsState::Open) return;
-                            api->request({.method = "order.place"}, [&](Result<WsApiResponse> x) {
+                            rpc->request(say("x"), [&](Result<std::string> x) {
                                 r = x;
-                                api->stop();
+                                rpc->stop();
                                 server.stop();
                             });
                         });
-    api->start();
+    rpc->start();
     io.run_for(5s);
     ASSERT_TRUE(r.has_value());
     ASSERT_FALSE(r->ok());
     EXPECT_EQ(r->error().code, ErrorCode::Timeout);
 }
 
-TEST(WsApi, ConnectionLostWithRequestInFlightIsTimeout) {
+TEST(WsRpc, ConnectionLostWithRequestInFlightIsTimeout) {
     asio::io_context io;
     TestServer server(io, [&](ServerWs& ws, int index) -> asio::awaitable<void> {
         if (index == 0) {
             co_await read_text(ws);  // take the request, then drop the connection
             co_return;
         }
-        co_await ack_everything(ws);
+        while (co_await read_text(ws)) {
+        }
     });
-    RateLimiter limiter;
     StateLog log;
-    std::optional<Result<WsApiResponse>> r;
-    std::shared_ptr<WsApi> api;
-    api = WsApi::create(io.get_executor(), server.client_tls(), server.endpoint("/"),
-                        fast_options(), limiter, kKey, 5s, [&](WsState s, const std::string& why) {
+    std::optional<Result<std::string>> r;
+    std::shared_ptr<WsRpc> rpc;
+    rpc = WsRpc::create(io.get_executor(), server.client_tls(), server.endpoint("/"),
+                        fast_options(), 5s, read_id, [&](WsState s, const std::string& why) {
                             log.handler()(s, why);
                             if (s == WsState::Open && !r) {
-                                api->request({.method = "order.place"},
-                                             [&](Result<WsApiResponse> x) { r = x; });
+                                rpc->request(say("x"), [&](Result<std::string> x) { r = x; });
                             }
                             if (s == WsState::Open && r) {  // reconnected
-                                api->stop();
+                                rpc->stop();
                                 server.stop();
                             }
                         });
-    api->start();
+    rpc->start();
     io.run_for(5s);
     ASSERT_TRUE(r.has_value());
     ASSERT_FALSE(r->ok());
@@ -585,42 +814,7 @@ TEST(WsApi, ConnectionLostWithRequestInFlightIsTimeout) {
               (std::vector{WsState::Open, WsState::Connecting, WsState::Open, WsState::Stopped}));
 }
 
-TEST(WsApi, Status429IsRateLimitedAndBlocksTheLimiter) {
-    asio::io_context io;
-    TestServer server(io, [&](ServerWs& ws, int) -> asio::awaitable<void> {
-        auto req = co_await read_text(ws);
-        const auto retry_at = std::chrono::duration_cast<std::chrono::milliseconds>(
-                                  std::chrono::system_clock::now().time_since_epoch())
-                                  .count() +
-                              30'000;
-        co_await write_text(ws, api_response(*req, 429,
-                                             R"("error":{"code":-1003,"msg":"Too many requests",)"
-                                             R"("data":{"retryAfter":)" +
-                                                 std::to_string(retry_at) + "}}"));
-        co_await ack_everything(ws);
-    });
-    RateLimiter limiter;
-    std::optional<Result<WsApiResponse>> r;
-    std::shared_ptr<WsApi> api;
-    api = WsApi::create(io.get_executor(), server.client_tls(), server.endpoint("/"),
-                        fast_options(), limiter, kKey, 2s, [&](WsState s, const std::string&) {
-                            if (s != WsState::Open) return;
-                            api->request({.method = "order.place"}, [&](Result<WsApiResponse> x) {
-                                r = x;
-                                api->stop();
-                                server.stop();
-                            });
-                        });
-    api->start();
-    io.run_for(5s);
-    ASSERT_TRUE(r.has_value());
-    EXPECT_EQ(r->error().code, ErrorCode::RateLimited);
-    auto wait = limiter.reserve(kKey, 1, false, std::chrono::system_clock::now(), 1h);
-    ASSERT_TRUE(wait.ok());
-    EXPECT_GT(*wait, 25s);
-}
-
-TEST(WsApi, RotationKeepsServingInFlightRequests) {
+TEST(WsRpc, RotationKeepsServingInFlightRequests) {
     asio::io_context io;
     bool old_session_closed_gracefully = false;
     int conn_of_b = -1;
@@ -628,7 +822,7 @@ TEST(WsApi, RotationKeepsServingInFlightRequests) {
         if (index == 0) {
             auto a = co_await read_text(ws);
             co_await sleep_for(ws, 600ms);  // the rotation happens meanwhile
-            co_await write_text(ws, api_response(*a, 200, R"("result":"a")"));
+            co_await write_text(ws, answer(*a, "a"));
             beast::flat_buffer buf;
             auto [ec, n] = co_await ws.async_read(buf, kAwait);
             old_session_closed_gracefully = ec == websocket::error::closed;
@@ -638,41 +832,47 @@ TEST(WsApi, RotationKeepsServingInFlightRequests) {
         auto b = co_await read_text(ws);
         if (!b) co_return;
         conn_of_b = index;
-        co_await write_text(ws, api_response(*b, 200, R"("result":"b")"));
-        co_await ack_everything(ws);
+        co_await write_text(ws, answer(*b, "b"));
+        while (co_await read_text(ws)) {
+        }
     });
 
-    RateLimiter limiter;
     auto opts = fast_options();
     opts.max_lifetime = 300ms;
-    std::optional<Result<WsApiResponse>> ra, rb;
-    std::shared_ptr<WsApi> api;
+    std::optional<Result<std::string>> ra, rb;
+    std::shared_ptr<WsRpc> rpc;
     asio::steady_timer later(io);
-    api = WsApi::create(io.get_executor(), server.client_tls(), server.endpoint("/"), opts, limiter,
-                        kKey, 3s, [&](WsState s, const std::string&) {
+    rpc = WsRpc::create(io.get_executor(), server.client_tls(), server.endpoint("/"), opts, 3s,
+                        read_id, [&](WsState s, const std::string&) {
                             if (s != WsState::Open || ra) return;
-                            api->request({.method = "a"}, [&](Result<WsApiResponse> x) { ra = x; });
+                            rpc->request(say("a"), [&](Result<std::string> x) { ra = x; });
                         });
     later.expires_after(450ms);  // after the rotation, before "a" is answered
-    later.async_wait(
-        [&](auto) { api->request({.method = "b"}, [&](Result<WsApiResponse> x) { rb = x; }); });
+    later.async_wait([&](auto) { rpc->request(say("b"), [&](Result<std::string> x) { rb = x; }); });
     asio::steady_timer done(io, 1500ms);
     done.async_wait([&](auto) {
-        api->stop();
+        rpc->stop();
         server.stop();
     });
-    api->start();
+    rpc->start();
     io.run_for(5s);
 
     ASSERT_TRUE(ra && ra->ok()) << (ra ? ra->error().message : "no result");
-    EXPECT_NE((*ra)->body.find(R"("result":"a")"), std::string::npos);
+    EXPECT_NE((*ra)->find(" a"), std::string::npos);
     ASSERT_TRUE(rb && rb->ok()) << (rb ? rb->error().message : "no result");
     EXPECT_EQ(conn_of_b, 1);
     EXPECT_TRUE(old_session_closed_gracefully);
 }
 
 // --- Live (network) --------------------------------------------------------------------------
-// Run with BINANCE_LIVE_TESTS=1. Public data only, no API key.
+// Run with BINANCE_LIVE_TESTS=1. Public data only, no API key. These go through the Binance
+// message formats that client.cpp plugs into the transport.
+
+namespace binance::detail {
+net::WsProtocol stream_protocol(Market market);
+std::string ws_api_message(std::uint64_t id, std::string_view method, std::string_view params_json);
+std::optional<std::uint64_t> ws_api_id(std::string_view msg);
+}  // namespace binance::detail
 
 class LiveWs : public ::testing::Test {
 protected:
@@ -682,10 +882,11 @@ protected:
 };
 
 TEST_F(LiveWs, FuturesAndSpotBookTickerStreams) {
+    using binance::Market;
     asio::io_context io;
     auto tls = make_tls_context();
     std::string futures_msg, spot_msg;
-    std::shared_ptr<WsStream> futures, spot;
+    std::shared_ptr<WsSubscriptions> futures, spot;
     auto maybe_stop = [&] {
         if (!futures_msg.empty() && !spot_msg.empty()) {
             futures->stop();
@@ -693,21 +894,20 @@ TEST_F(LiveWs, FuturesAndSpotBookTickerStreams) {
         }
     };
     futures =
-        WsStream::create(io.get_executor(), tls, {"fstream.binance.com", "443", "/stream"}, {},
-                         [&](std::string_view m) {
-                             if (futures_msg.empty()) futures_msg = m;
-                             maybe_stop();
-                         },
-                         {});
-    auto spot_opts = WsOptions{};
-    spot_opts.max_streams = 1024;
-    spot = WsStream::create(io.get_executor(), tls, {"stream.binance.com", "443", "/stream"},
-                            spot_opts,
-                            [&](std::string_view m) {
-                                if (spot_msg.empty()) spot_msg = m;
-                                maybe_stop();
-                            },
-                            {});
+        WsSubscriptions::create(io.get_executor(), tls, {"fstream.binance.com", "443", "/stream"},
+                                {}, binance::detail::stream_protocol(Market::Futures),
+                                [&](std::string_view m) {
+                                    if (futures_msg.empty()) futures_msg = m;
+                                    maybe_stop();
+                                },
+                                {});
+    spot = WsSubscriptions::create(io.get_executor(), tls, {"stream.binance.com", "443", "/stream"},
+                                   {}, binance::detail::stream_protocol(Market::Spot),
+                                   [&](std::string_view m) {
+                                       if (spot_msg.empty()) spot_msg = m;
+                                       maybe_stop();
+                                   },
+                                   {});
     std::optional<Result<void>> fdone, sdone;
     futures->subscribe({"btcusdt@bookTicker"}, [&](Result<void> r) { fdone = r; });
     spot->subscribe({"btcusdt@bookTicker"}, [&](Result<void> r) { sdone = r; });
@@ -725,28 +925,28 @@ TEST_F(LiveWs, FuturesAndSpotBookTickerStreams) {
 TEST_F(LiveWs, FuturesWebSocketApiTickerPrice) {
     asio::io_context io;
     auto tls = make_tls_context();
-    RateLimiter limiter;
-    limiter.set_limits("ws-fapi.binance.com", {{1min, 2400, false}});
-    std::optional<Result<WsApiResponse>> r;
-    std::shared_ptr<WsApi> api;
-    api = WsApi::create(
-        io.get_executor(), tls, {"ws-fapi.binance.com", "443", "/ws-fapi/v1"}, {}, limiter,
-        "ws-fapi.binance.com", 10s, [&](WsState s, const std::string& why) {
-            if (s == WsState::Connecting) std::cerr << "connecting: " << why << "\n";
-            if (s != WsState::Open) return;
-            api->request({.method = "ticker.price", .params_json = R"({"symbol":"BTCUSDT"})"},
-                         [&](Result<WsApiResponse> x) {
-                             r = x;
-                             api->stop();
-                         });
-        });
-    api->start();
+    std::optional<Result<std::string>> r;
+    std::shared_ptr<WsRpc> rpc;
+    rpc = WsRpc::create(io.get_executor(), tls, {"ws-fapi.binance.com", "443", "/ws-fapi/v1"}, {},
+                        10s, binance::detail::ws_api_id, [&](WsState s, const std::string& why) {
+                            if (s == WsState::Connecting)
+                                std::cerr << "connecting: " << why << "\n";
+                            if (s != WsState::Open) return;
+                            rpc->request(
+                                [](std::uint64_t id) {
+                                    return binance::detail::ws_api_message(
+                                        id, "ticker.price", R"({"symbol":"BTCUSDT"})");
+                                },
+                                [&](Result<std::string> x) {
+                                    r = x;
+                                    rpc->stop();
+                                });
+                        });
+    rpc->start();
     io.run_for(15s);
 
     ASSERT_TRUE(r.has_value());
     ASSERT_TRUE(r->ok()) << r->error().message;
-    EXPECT_EQ((*r)->status, 200) << (*r)->body;
-    EXPECT_NE((*r)->body.find("\"price\""), std::string::npos) << (*r)->body;
-    EXPECT_GT(limiter.used("ws-fapi.binance.com", 1min, false, std::chrono::system_clock::now()),
-              0);
+    EXPECT_NE((*r)->find(R"("status":200)"), std::string::npos) << **r;
+    EXPECT_NE((*r)->find("\"price\""), std::string::npos) << **r;
 }

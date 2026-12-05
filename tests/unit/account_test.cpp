@@ -577,9 +577,9 @@ public:
         : host_(std::move(host)),
           key_(std::move(key)),
           secret_(std::move(secret)),
-          tls_(detail::make_tls_context()),
+          tls_(net::make_tls_context()),
           work_(io_.get_executor()),
-          http_(detail::HttpClient::create(io_.get_executor(), tls_, limiter_, 10s)),
+          http_(net::HttpClient::create(io_.get_executor(), tls_, {.timeout = 10s})),
           thread_([this] { io_.run(); }) {}
 
     ~DemoRest() {
@@ -589,7 +589,7 @@ public:
         thread_.join();
     }
 
-    Result<std::string> call(detail::http::verb method, const std::string& path, std::string params,
+    Result<std::string> call(net::http::verb method, const std::string& path, std::string params,
                              bool sign = true) {
         if (sign) {
             if (!params.empty()) params += '&';
@@ -599,14 +599,14 @@ public:
                                          .count());
             params += "&signature=" + detail::hmac_sha256_hex(secret_, params);
         }
-        std::promise<Result<detail::HttpResponse>> p;
+        std::promise<Result<net::HttpResponse>> p;
         auto f = p.get_future();
         http_->request({.method = method,
                         .host = host_,
                         .target = path + (params.empty() ? "" : "?" + params),
                         .headers = {{"X-MBX-APIKEY", key_}},
                         .idempotent = false},
-                       [&p](Result<detail::HttpResponse> r) { p.set_value(std::move(r)); });
+                       [&p](Result<net::HttpResponse> r) { p.set_value(std::move(r)); });
         auto r = f.get();
         if (!r) return r.error();
         if (r->status != 200) {
@@ -617,16 +617,16 @@ public:
     }
 
     std::string post(const std::string& path, const std::string& params) {
-        auto r = call(detail::http::verb::post, path, params);
+        auto r = call(net::http::verb::post, path, params);
         EXPECT_TRUE(r.ok()) << r.error().message;
         return r.ok() ? *r : std::string{};
     }
 
     /// Cancel every BTCUSDT order and close any BTCUSDT position.
     void cleanup() {
-        (void)call(detail::http::verb::delete_, "/fapi/v1/allOpenOrders", "symbol=BTCUSDT");
-        (void)call(detail::http::verb::delete_, "/fapi/v1/algoOpenOrders", "symbol=BTCUSDT");
-        auto risk = call(detail::http::verb::get, "/fapi/v3/positionRisk", "symbol=BTCUSDT");
+        (void)call(net::http::verb::delete_, "/fapi/v1/allOpenOrders", "symbol=BTCUSDT");
+        (void)call(net::http::verb::delete_, "/fapi/v1/algoOpenOrders", "symbol=BTCUSDT");
+        auto risk = call(net::http::verb::get, "/fapi/v3/positionRisk", "symbol=BTCUSDT");
         if (!risk) return;
         auto pos = detail::parse_position_risk(*risk);
         if (!pos) return;
@@ -641,7 +641,7 @@ public:
 
     /// A BUY limit price 40% below the mark price: rests without filling.
     std::string far_price() {
-        auto r = call(detail::http::verb::get, "/fapi/v1/premiumIndex", "symbol=BTCUSDT", false);
+        auto r = call(net::http::verb::get, "/fapi/v1/premiumIndex", "symbol=BTCUSDT", false);
         EXPECT_TRUE(r.ok());
         const auto at = r->find("\"markPrice\":\"");
         const double mark = std::stod(r->substr(at + 13));
@@ -656,8 +656,7 @@ private:
     boost::asio::io_context io_;
     boost::asio::ssl::context tls_;
     boost::asio::executor_work_guard<boost::asio::io_context::executor_type> work_;
-    detail::RateLimiter limiter_;
-    std::shared_ptr<detail::HttpClient> http_;
+    std::shared_ptr<net::HttpClient> http_;
     std::thread thread_;
 };
 
@@ -762,7 +761,7 @@ TEST_F(LiveAccount, WatchesLoadThenFollowTheStream) {
     ASSERT_TRUE(rest_open.ok()) << rest_open.error().message;
     ASSERT_EQ(rest_open->size(), 1u);
     EXPECT_EQ((*rest_open)[0].id, limit);
-    (void)rest->call(detail::http::verb::delete_, "/fapi/v1/order",
+    (void)rest->call(net::http::verb::delete_, "/fapi/v1/order",
                      "symbol=BTCUSDT&orderId=" + std::to_string(limit));
     ASSERT_TRUE(eventually([&] { return client.watch_open_orders(F, "BTCUSDT")->empty(); }));
 
@@ -780,7 +779,7 @@ TEST_F(LiveAccount, WatchesLoadThenFollowTheStream) {
     EXPECT_EQ((*algos)[0].type, OrderType::StopMarket);
     EXPECT_TRUE(client.watch_open_orders(F, "BTCUSDT")->empty());
     EXPECT_EQ(client.get_algo_orders_rest_api("BTCUSDT")->size(), 1u);
-    (void)rest->call(detail::http::verb::delete_, "/fapi/v1/algoOrder", "clientAlgoId=" + algo_id);
+    (void)rest->call(net::http::verb::delete_, "/fapi/v1/algoOrder", "clientAlgoId=" + algo_id);
     ASSERT_TRUE(eventually([&] { return client.watch_algo_orders("BTCUSDT")->empty(); }));
 
     const Decimal before = client.watch_balance(F)->at("USDT").total;
@@ -852,7 +851,7 @@ TEST_F(LiveAccount, WatchOrder) {
     EXPECT_EQ(o->id, placed);
     EXPECT_EQ(client.watch_order(F, {"BTCUSDT", placed})->client_order_id, id);
 
-    (void)rest->call(detail::http::verb::delete_, "/fapi/v1/order",
+    (void)rest->call(net::http::verb::delete_, "/fapi/v1/order",
                      "symbol=BTCUSDT&origClientOrderId=" + id);
     // No longer open: read over REST.
     ASSERT_TRUE(eventually([&] {
@@ -891,7 +890,7 @@ TEST_F(LiveAccount, ReconnectReloads) {
 
     // While "disconnected" again: the order is cancelled, the position closed.
     detail::TestHook::drop_account_events(client, F, true);
-    (void)rest->call(detail::http::verb::delete_, "/fapi/v1/order",
+    (void)rest->call(net::http::verb::delete_, "/fapi/v1/order",
                      "symbol=BTCUSDT&orderId=" + std::to_string(limit));
     order_id_of(rest->post("/fapi/v1/order",
                            "symbol=BTCUSDT&side=SELL&type=MARKET&quantity=0.003&reduceOnly=true"));
@@ -936,13 +935,13 @@ protected:
         if (rest) cleanup();
     }
     void cleanup() {
-        (void)rest->call(detail::http::verb::delete_, "/api/v3/openOrders", "symbol=BTCUSDT");
+        (void)rest->call(net::http::verb::delete_, "/api/v3/openOrders", "symbol=BTCUSDT");
     }
 
     /// A resting BUY limit order 40% under the market; returns its order id.
     std::int64_t place_far_buy(const std::string& client_id) {
         auto ticker =
-            rest->call(detail::http::verb::get, "/api/v3/ticker/price", "symbol=BTCUSDT", false);
+            rest->call(net::http::verb::get, "/api/v3/ticker/price", "symbol=BTCUSDT", false);
         EXPECT_TRUE(ticker.ok());
         const auto at = ticker->find("\"price\":\"");
         const double px = std::stod(ticker->substr(at + 9));
@@ -951,7 +950,7 @@ protected:
                                       .to_string();
         const std::string body = rest->post(
             "/api/v3/order",
-            "symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=0.0002&price=" + price +
+            "symbol=BTCUSDT&side=BUY&type=LIMIT&timeInForce=GTC&quantity=0.0005&price=" + price +
                 "&newClientOrderId=" + client_id);
         auto o = detail::parse_spot_order(body);
         if (o) return o->id;
@@ -1000,7 +999,7 @@ TEST_F(LiveSpotAccount, BalancesAndOpenOrdersFollowTheStream) {
     EXPECT_EQ(one->status, OrderStatus::New);
     EXPECT_EQ(one->id, placed);
 
-    (void)rest->call(detail::http::verb::delete_, "/api/v3/order",
+    (void)rest->call(net::http::verb::delete_, "/api/v3/order",
                      "symbol=BTCUSDT&origClientOrderId=" + id);
     ASSERT_TRUE(eventually([&] { return client.watch_open_orders(S, "BTCUSDT")->empty(); }));
     auto ended = client.watch_order(S, {"BTCUSDT", placed});
@@ -1034,7 +1033,7 @@ TEST_F(LiveSpotAccount, ReconnectReloads) {
 
     // Cancelled while "disconnected" again.
     detail::TestHook::drop_account_events(client, S, true);
-    (void)rest->call(detail::http::verb::delete_, "/api/v3/order",
+    (void)rest->call(net::http::verb::delete_, "/api/v3/order",
                      "symbol=BTCUSDT&origClientOrderId=" + id);
     std::this_thread::sleep_for(2s);
     detail::TestHook::drop_account_events(client, S, false);

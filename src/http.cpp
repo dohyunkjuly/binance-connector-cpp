@@ -1,13 +1,10 @@
 #include "http.hpp"
 
-#include <binance/version.hpp>
-
 #include <boost/asio/as_tuple.hpp>
 #include <boost/asio/co_spawn.hpp>
 #include <boost/asio/detached.hpp>
 #include <boost/asio/ip/tcp.hpp>
 #include <boost/asio/ssl.hpp>
-#include <boost/asio/steady_timer.hpp>
 #include <boost/asio/use_awaitable.hpp>
 #include <boost/beast/core.hpp>
 #include <boost/beast/http.hpp>
@@ -16,7 +13,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <charconv>
 #include <cstdlib>
 #include <filesystem>
 
@@ -30,14 +26,14 @@
 #undef OCSP_RESPONSE
 #endif
 
-namespace binance::detail {
+namespace net {
 
 namespace beast = boost::beast;
 using tcp = asio::ip::tcp;
 using namespace std::chrono_literals;
 
 constexpr auto kAwait = asio::as_tuple(asio::use_awaitable);
-constexpr std::size_t kMaxBodyBytes = 64 * 1024 * 1024;  // spot exchangeInfo is >10 MB
+constexpr std::size_t kMaxBodyBytes = 64 * 1024 * 1024;
 constexpr auto kMaxIdleAge = 30s;  // don't reuse connections the server may have closed
 
 namespace {
@@ -99,68 +95,50 @@ std::int64_t epoch_ms(RateLimiter::TimePoint t) {
     return std::chrono::duration_cast<std::chrono::milliseconds>(t.time_since_epoch()).count();
 }
 
-/// Binance writes minutes as "1m" (spot) or "1M" (futures), so the unit is case-insensitive.
-std::optional<std::chrono::milliseconds> parse_header_interval(std::string_view s) {
-    if (s.size() < 2) return std::nullopt;
-    std::int64_t n = 0;
-    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size() - 1, n);
-    if (ec != std::errc{} || ptr != s.data() + s.size() - 1 || n <= 0) return std::nullopt;
-    switch (std::tolower(static_cast<unsigned char>(s.back()))) {
-        case 's': return std::chrono::seconds{n};
-        case 'm': return std::chrono::minutes{n};
-        case 'h': return std::chrono::hours{n};
-        case 'd': return std::chrono::days{n};
-        default: return std::nullopt;
-    }
-}
-
-std::optional<int> parse_int(std::string_view s) {
-    int v = 0;
-    auto [ptr, ec] = std::from_chars(s.data(), s.data() + s.size(), v);
-    if (ec != std::errc{} || ptr != s.data() + s.size()) return std::nullopt;
-    return v;
-}
-
 }  // namespace
 
-void RateLimiter::set_limits(const std::string& host, std::vector<RateLimit> limits) {
+void RateLimiter::set_limits(const std::string& key, std::vector<RateLimit> limits) {
     std::lock_guard lock(mu_);
-    auto& h = hosts_[host];
-    h.windows.clear();
-    for (auto& l : limits) h.windows.push_back(Window{l});
+    auto& k = keys_[key];
+    k.windows.clear();
+    for (auto& l : limits) k.windows.push_back(Window{l});
 }
 
-Result<std::chrono::milliseconds> RateLimiter::reserve(const std::string& host, int weight,
-                                                       bool is_order, TimePoint now,
+Result<std::chrono::milliseconds> RateLimiter::reserve(const std::string& key,
+                                                       const std::vector<RateCost>& costs,
+                                                       TimePoint now,
                                                        std::chrono::milliseconds max_wait) {
     std::lock_guard lock(mu_);
-    auto& h = hosts_[host];
+    auto& k = keys_[key];
 
-    if (now < h.blocked_until) {
-        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(h.blocked_until - now);
-        if (h.banned) {
-            return Error{ErrorCode::IpBanned, "IP banned by Binance for another " +
-                                                  std::to_string(wait.count()) + " ms"};
-        }
-        if (wait > max_wait) {
-            return Error{ErrorCode::RateLimited, "rate limited by Binance for another " +
-                                                     std::to_string(wait.count()) + " ms"};
-        }
-        return wait;
+    if (now < k.blocked_until) {
+        const auto wait = std::chrono::ceil<std::chrono::milliseconds>(k.blocked_until - now);
+        if (k.blocked_may_wait && wait <= max_wait) return wait;
+        Error e = k.blocked_error;
+        e.message += " for another " + std::to_string(wait.count()) + " ms";
+        return e;
     }
-    h.banned = false;
+
+    // Units this request costs in a window's bucket; 0 = the window does not apply.
+    const auto cost_in = [&](const Window& w) {
+        int units = 0;
+        for (const auto& c : costs) {
+            if (c.bucket == w.limit.bucket) units += c.units;
+        }
+        return units;
+    };
 
     const std::int64_t now_ms = epoch_ms(now);
     std::int64_t wait_ms = 0;
-    for (auto& w : h.windows) {
-        if (w.limit.counts_orders && !is_order) continue;
+    for (auto& w : k.windows) {
+        const int cost = cost_in(w);
+        if (cost <= 0) continue;
         const std::int64_t len = w.limit.interval.count();
         const std::int64_t idx = now_ms / len;
         if (idx != w.index) {
             w.index = idx;
             w.used = 0;
         }
-        const int cost = w.limit.counts_orders ? 1 : weight;
         const int cap = std::max(1, static_cast<int>(w.limit.max * safety_));
         // A request heavier than the whole cap may still go when the window is empty.
         if (w.used > 0 && w.used + cost > cap) {
@@ -176,67 +154,41 @@ Result<std::chrono::milliseconds> RateLimiter::reserve(const std::string& host, 
         return std::chrono::milliseconds{wait_ms};
     }
 
-    for (auto& w : h.windows) {
-        if (w.limit.counts_orders && !is_order) continue;
-        w.used += w.limit.counts_orders ? 1 : weight;
-    }
+    for (auto& w : k.windows) w.used += cost_in(w);
     return std::chrono::milliseconds{0};
 }
 
-void RateLimiter::on_response(const std::string& host, unsigned status,
-                              const std::vector<std::pair<std::string, std::string>>& headers,
-                              TimePoint now) {
+void RateLimiter::set_used(const std::string& key, int bucket, std::chrono::milliseconds interval,
+                           int used, TimePoint now) {
     std::lock_guard lock(mu_);
-    auto& h = hosts_[host];
     const std::int64_t now_ms = epoch_ms(now);
-
-    std::optional<int> retry_after;
-    for (const auto& [name, value] : headers) {
-        if (name == "retry-after") {
-            retry_after = parse_int(value);
-            continue;
-        }
-        bool orders = false;
-        std::string_view suffix;
-        constexpr std::string_view kWeight = "x-mbx-used-weight-";
-        constexpr std::string_view kOrders = "x-mbx-order-count-";
-        if (name.starts_with(kWeight)) {
-            suffix = std::string_view{name}.substr(kWeight.size());
-        } else if (name.starts_with(kOrders)) {
-            suffix = std::string_view{name}.substr(kOrders.size());
-            orders = true;
+    for (auto& w : keys_[key].windows) {
+        if (w.limit.bucket != bucket || w.limit.interval != interval) continue;
+        const std::int64_t idx = now_ms / w.limit.interval.count();
+        if (idx == w.index) {
+            w.used = std::max(w.used, used);  // ours may include requests still in flight
         } else {
-            continue;
+            w.index = idx;
+            w.used = used;
         }
-        const auto interval = parse_header_interval(suffix);
-        const auto used = parse_int(value);
-        if (!interval || !used) continue;
-
-        for (auto& w : h.windows) {
-            if (w.limit.counts_orders != orders || w.limit.interval != *interval) continue;
-            const std::int64_t idx = now_ms / w.limit.interval.count();
-            if (idx == w.index) {
-                w.used = std::max(w.used, *used);  // ours may include requests still in flight
-            } else {
-                w.index = idx;
-                w.used = *used;
-            }
-        }
-    }
-
-    if (status == 429 || status == 418) {
-        h.blocked_until = now + std::chrono::seconds{retry_after.value_or(60)};
-        h.banned = status == 418;
     }
 }
 
-int RateLimiter::used(const std::string& host, std::chrono::milliseconds interval, bool orders,
+void RateLimiter::block(const std::string& key, TimePoint until, Error error, bool may_wait) {
+    std::lock_guard lock(mu_);
+    auto& k = keys_[key];
+    k.blocked_until = until;
+    k.blocked_error = std::move(error);
+    k.blocked_may_wait = may_wait;
+}
+
+int RateLimiter::used(const std::string& key, std::chrono::milliseconds interval, int bucket,
                       TimePoint now) const {
     std::lock_guard lock(mu_);
-    auto it = hosts_.find(host);
-    if (it == hosts_.end()) return 0;
+    auto it = keys_.find(key);
+    if (it == keys_.end()) return 0;
     for (const auto& w : it->second.windows) {
-        if (w.limit.counts_orders == orders && w.limit.interval == interval) {
+        if (w.limit.bucket == bucket && w.limit.interval == interval) {
             return w.index == epoch_ms(now) / interval.count() ? w.used : 0;
         }
     }
@@ -256,10 +208,6 @@ Error to_error(const boost::system::error_code& ec, std::string_view what) {
     const bool timeout = ec == beast::error::timeout || ec == asio::error::timed_out;
     return Error{timeout ? ErrorCode::Timeout : ErrorCode::Network,
                  std::string(what) + ": " + ec.message()};
-}
-
-bool is_interesting_header(std::string_view lower_name) {
-    return lower_name.starts_with("x-mbx-") || lower_name == "retry-after";
 }
 
 }  // namespace
@@ -324,14 +272,12 @@ Result<std::string> gunzip(std::string_view in, std::size_t max_size) {
 }
 
 std::shared_ptr<HttpClient> HttpClient::create(asio::any_io_executor ex, ssl::context& tls,
-                                               RateLimiter& limiter,
-                                               std::chrono::milliseconds timeout) {
-    return std::shared_ptr<HttpClient>(new HttpClient(std::move(ex), tls, limiter, timeout));
+                                               HttpOptions options) {
+    return std::shared_ptr<HttpClient>(new HttpClient(std::move(ex), tls, std::move(options)));
 }
 
-HttpClient::HttpClient(asio::any_io_executor ex, ssl::context& tls, RateLimiter& limiter,
-                       std::chrono::milliseconds timeout)
-    : ex_(std::move(ex)), tls_(tls), limiter_(limiter), timeout_(timeout) {}
+HttpClient::HttpClient(asio::any_io_executor ex, ssl::context& tls, HttpOptions options)
+    : ex_(std::move(ex)), tls_(tls), options_(std::move(options)) {}
 
 void HttpClient::request(HttpRequest req, Callback cb) {
     asio::co_spawn(ex_, run_with_callback(shared_from_this(), std::move(req), std::move(cb)),
@@ -381,7 +327,7 @@ asio::awaitable<Result<std::unique_ptr<HttpClient::Connection>>> HttpClient::con
     auto [rec, endpoints] = co_await resolver.async_resolve(host, "443", kAwait);
     if (rec) co_return to_error(rec, "resolve " + host);
 
-    tcp_stream.expires_after(timeout_);
+    tcp_stream.expires_after(options_.timeout);
     auto [cec, ep] = co_await tcp_stream.async_connect(endpoints, kAwait);
     if (cec) co_return to_error(cec, "connect " + host);
 
@@ -398,23 +344,14 @@ asio::awaitable<Result<std::unique_ptr<HttpClient::Connection>>> HttpClient::con
 }
 
 asio::awaitable<Result<HttpResponse>> HttpClient::co_request(HttpRequest req) {
-    for (;;) {
-        auto wait = limiter_.reserve(req.host, req.weight, req.is_order,
-                                     std::chrono::system_clock::now(), timeout_);
-        if (!wait) co_return wait.error();
-        if (wait->count() == 0) break;
-        asio::steady_timer timer(ex_, *wait);
-        co_await timer.async_wait(kAwait);
-    }
-
     http::request<http::string_body> breq{req.method, req.target, 11};
     breq.set(http::field::host, req.host);
-    breq.set(http::field::user_agent, "binance-connector-cpp/" + std::string(version()));
-    breq.set(http::field::accept_encoding, "gzip");  // 18 MB spot exchangeInfo -> 0.3 MB
+    if (!options_.user_agent.empty()) breq.set(http::field::user_agent, options_.user_agent);
+    breq.set(http::field::accept_encoding, "gzip");
     breq.keep_alive(true);
     for (const auto& [name, value] : req.headers) breq.set(name, value);
     if (!req.body.empty()) {
-        breq.set(http::field::content_type, "application/x-www-form-urlencoded");
+        breq.set(http::field::content_type, req.content_type);
         breq.body() = req.body;
     }
     breq.prepare_payload();
@@ -431,7 +368,7 @@ asio::awaitable<Result<HttpResponse>> HttpClient::co_request(HttpRequest req) {
         }
 
         auto& tcp_stream = beast::get_lowest_layer(conn->stream);
-        tcp_stream.expires_after(timeout_);
+        tcp_stream.expires_after(options_.timeout);
 
         auto [wec, wn] = co_await http::async_write(conn->stream, breq, kAwait);
         if (wec) {
@@ -465,21 +402,12 @@ asio::awaitable<Result<HttpResponse>> HttpClient::co_request(HttpRequest req) {
             std::string name(field.name_string());
             std::transform(name.begin(), name.end(), name.begin(),
                            [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-            if (is_interesting_header(name)) out.headers.emplace_back(name, field.value());
+            out.headers.emplace_back(std::move(name), field.value());
         }
-
-        limiter_.on_response(req.host, out.status, out.headers, std::chrono::system_clock::now());
 
         if (res.keep_alive()) return_idle(req.host, std::move(conn));
-
-        if (out.status == 429) {
-            co_return Error{ErrorCode::RateLimited, "HTTP 429 from " + req.host + ": " + out.body};
-        }
-        if (out.status == 418) {
-            co_return Error{ErrorCode::IpBanned, "HTTP 418 from " + req.host + ": " + out.body};
-        }
         co_return out;
     }
 }
 
-}  // namespace binance::detail
+}  // namespace net

@@ -6,20 +6,24 @@
 #include <boost/beast/zlib.hpp>
 
 #include <cstdlib>
+#include <iostream>
 #include <optional>
 
-using namespace binance;
-using namespace binance::detail;
+using namespace net;
 using namespace std::chrono_literals;
 
 namespace {
 
-const std::string kHost = "fapi.binance.com";
+const std::string kHost = "api.example.com";
 
 /// 2024-01-01 00:00:00 UTC + offset; aligned to minute boundaries.
 RateLimiter::TimePoint at(std::chrono::milliseconds offset) {
     return RateLimiter::TimePoint{std::chrono::milliseconds{1'704'067'200'000}} + offset;
 }
+
+// Two things a server might count separately.
+constexpr int kLoad = 0;
+constexpr int kWrites = 1;
 
 }  // namespace
 
@@ -27,86 +31,106 @@ RateLimiter::TimePoint at(std::chrono::milliseconds offset) {
 
 TEST(RateLimiter, NoLimitsConfiguredAlwaysGo) {
     RateLimiter lim;
-    auto r = lim.reserve(kHost, 1000, false, at(0ms), 10s);
+    auto r = lim.reserve(kHost, {{kLoad, 1000}}, at(0ms), 10s);
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(*r, 0ms);
 }
 
-TEST(RateLimiter, CountsWeightAndWaitsForNextWindow) {
+TEST(RateLimiter, CountsUnitsAndWaitsForNextWindow) {
     RateLimiter lim(1.0);
-    lim.set_limits(kHost, {{1min, 100, false}});
+    lim.set_limits(kHost, {{1min, 100, kLoad}});
 
-    EXPECT_EQ(*lim.reserve(kHost, 60, false, at(0ms), 1min), 0ms);
-    EXPECT_EQ(*lim.reserve(kHost, 40, false, at(10s), 1min), 0ms);
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(10s)), 100);
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 60}}, at(0ms), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 40}}, at(10s), 1min), 0ms);
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(10s)), 100);
 
     // Full: must wait until the minute ends (50 s from t=10s).
-    auto r = lim.reserve(kHost, 1, false, at(10s), 1min);
+    auto r = lim.reserve(kHost, {{kLoad, 1}}, at(10s), 1min);
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(*r, 50s);
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(10s)), 100);  // nothing reserved
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(10s)), 100);  // nothing reserved
 
-    EXPECT_EQ(*lim.reserve(kHost, 1, false, at(60s), 1min), 0ms);
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(60s)), 1);
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}}, at(60s), 1min), 0ms);
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(60s)), 1);
 }
 
 TEST(RateLimiter, SafetyMargin) {
     RateLimiter lim(0.9);
-    lim.set_limits(kHost, {{1min, 100, false}});
-    EXPECT_EQ(*lim.reserve(kHost, 90, false, at(0ms), 1min), 0ms);
-    EXPECT_GT(*lim.reserve(kHost, 1, false, at(0ms), 1min), 0ms);
+    lim.set_limits(kHost, {{1min, 100, kLoad}});
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 90}}, at(0ms), 1min), 0ms);
+    EXPECT_GT(*lim.reserve(kHost, {{kLoad, 1}}, at(0ms), 1min), 0ms);
 }
 
 TEST(RateLimiter, WaitLongerThanMaxIsAnError) {
     RateLimiter lim(1.0);
-    lim.set_limits(kHost, {{1min, 10, false}});
-    ASSERT_EQ(*lim.reserve(kHost, 10, false, at(0ms), 1min), 0ms);
-    auto r = lim.reserve(kHost, 1, false, at(1s), 5s);
+    lim.set_limits(kHost, {{1min, 10, kLoad}});
+    ASSERT_EQ(*lim.reserve(kHost, {{kLoad, 10}}, at(0ms), 1min), 0ms);
+    auto r = lim.reserve(kHost, {{kLoad, 1}}, at(1s), 5s);
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.error().code, ErrorCode::RateLimited);
 }
 
-TEST(RateLimiter, OrderLimitsOnlyCountOrders) {
+TEST(RateLimiter, BucketsAreCountedSeparately) {
     RateLimiter lim(1.0);
-    lim.set_limits(kHost, {{1min, 1000, false}, {10s, 2, true}});
-    EXPECT_EQ(*lim.reserve(kHost, 1, true, at(0ms), 1min), 0ms);
-    EXPECT_EQ(*lim.reserve(kHost, 1, true, at(1s), 1min), 0ms);
-    EXPECT_EQ(*lim.reserve(kHost, 5, false, at(2s), 1min), 0ms);  // not an order: unaffected
-    EXPECT_EQ(*lim.reserve(kHost, 1, true, at(2s), 1min), 8s);    // third order waits for t=10s
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(2s)), 7);
+    lim.set_limits(kHost, {{1min, 1000, kLoad}, {10s, 2, kWrites}});
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}, {kWrites, 1}}, at(0ms), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}, {kWrites, 1}}, at(1s), 1min), 0ms);
+    // No write units: the write limit does not apply.
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 5}}, at(2s), 1min), 0ms);
+    // The third write waits for t=10s, and reserves nothing meanwhile.
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}, {kWrites, 1}}, at(2s), 1min), 8s);
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(2s)), 7);
+    EXPECT_EQ(lim.used(kHost, 10s, kWrites, at(2s)), 2);
 }
 
-TEST(RateLimiter, HeadersCorrectUsage) {
+TEST(RateLimiter, KeysAreIndependent) {
     RateLimiter lim(1.0);
-    lim.set_limits(kHost, {{1min, 2400, false}, {10s, 300, true}});
-    lim.on_response(kHost, 200, {{"x-mbx-used-weight-1m", "1500"}, {"x-mbx-order-count-10s", "12"}},
-                    at(5s));
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(5s)), 1500);
-    EXPECT_EQ(lim.used(kHost, 10s, true, at(5s)), 12);
-    // Header for an unconfigured window is ignored.
-    lim.on_response(kHost, 200, {{"x-mbx-used-weight-1d", "5"}}, at(5s));
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(5s)), 1500);
-    // Header never lowers our own count within the same window (requests still in flight).
-    lim.on_response(kHost, 200, {{"x-mbx-used-weight-1m", "10"}}, at(6s));
-    EXPECT_EQ(lim.used(kHost, 1min, false, at(6s)), 1500);
+    lim.set_limits("a", {{1min, 1, kLoad}});
+    lim.set_limits("b", {{1min, 1, kLoad}});
+    EXPECT_EQ(*lim.reserve("a", {{kLoad, 1}}, at(0ms), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve("b", {{kLoad, 1}}, at(0ms), 1min), 0ms);
+    EXPECT_GT(*lim.reserve("a", {{kLoad, 1}}, at(0ms), 1min), 0ms);
 }
 
-TEST(RateLimiter, Http429BlocksUntilRetryAfter) {
+TEST(RateLimiter, ServerReportedUsageCorrectsTheCount) {
+    RateLimiter lim(1.0);
+    lim.set_limits(kHost, {{1min, 2400, kLoad}, {10s, 300, kWrites}});
+    lim.set_used(kHost, kLoad, 1min, 1500, at(5s));
+    lim.set_used(kHost, kWrites, 10s, 12, at(5s));
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(5s)), 1500);
+    EXPECT_EQ(lim.used(kHost, 10s, kWrites, at(5s)), 12);
+    // A window that is not configured is ignored.
+    lim.set_used(kHost, kLoad, 24h, 5, at(5s));
+    EXPECT_EQ(lim.used(kHost, 24h, kLoad, at(5s)), 0);
+    // Never lowers our own count within the same window (requests still in flight).
+    lim.set_used(kHost, kLoad, 1min, 10, at(6s));
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(6s)), 1500);
+    // A new window starts from what the server says.
+    lim.set_used(kHost, kLoad, 1min, 10, at(61s));
+    EXPECT_EQ(lim.used(kHost, 1min, kLoad, at(61s)), 10);
+}
+
+TEST(RateLimiter, BlockThatMayBeWaitedOut) {
     RateLimiter lim;
-    lim.on_response(kHost, 429, {{"retry-after", "30"}}, at(0ms));
-    auto r = lim.reserve(kHost, 1, false, at(10s), 1min);
+    lim.block(kHost, at(30s), Error{ErrorCode::RateLimited, "slow down"}, true);
+    auto r = lim.reserve(kHost, {{kLoad, 1}}, at(10s), 1min);
     ASSERT_TRUE(r.ok());
     EXPECT_EQ(*r, 20s);
-    EXPECT_EQ(*lim.reserve(kHost, 1, false, at(30s), 1min), 0ms);
+    // Longer than the caller is willing to wait: the error, with the time left.
+    auto refused = lim.reserve(kHost, {{kLoad, 1}}, at(10s), 5s);
+    ASSERT_FALSE(refused.ok());
+    EXPECT_EQ(refused.error().code, ErrorCode::RateLimited);
+    EXPECT_EQ(refused.error().message, "slow down for another 20000 ms");
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}}, at(30s), 1min), 0ms);
 }
 
-TEST(RateLimiter, Http418RefusesUntilBanEnds) {
+TEST(RateLimiter, BlockThatRefuses) {
     RateLimiter lim;
-    lim.on_response(kHost, 418, {{"retry-after", "120"}}, at(0ms));
-    auto r = lim.reserve(kHost, 1, false, at(10s), 10min);
+    lim.block(kHost, at(120s), Error{ErrorCode::IpBanned, "banned"}, false);
+    auto r = lim.reserve(kHost, {{kLoad, 1}}, at(10s), 10min);
     ASSERT_FALSE(r.ok());
     EXPECT_EQ(r.error().code, ErrorCode::IpBanned);
-    EXPECT_EQ(*lim.reserve(kHost, 1, false, at(120s), 1min), 0ms);
+    EXPECT_EQ(*lim.reserve(kHost, {{kLoad, 1}}, at(120s), 1min), 0ms);
 }
 
 // --- gzip ---------------------------------------------------------------------------------
@@ -199,10 +223,7 @@ protected:
 TEST_F(LiveHttp, FuturesAndSpotServerTimeWithKeepAlive) {
     boost::asio::io_context io;
     auto tls = make_tls_context();
-    RateLimiter limiter;
-    limiter.set_limits("fapi.binance.com", {{1min, 2400, false}});
-    limiter.set_limits("api.binance.com", {{1min, 6000, false}});
-    auto client = HttpClient::create(io.get_executor(), tls, limiter, 10s);
+    auto client = HttpClient::create(io.get_executor(), tls, {.timeout = 10s});
 
     std::optional<Result<HttpResponse>> futures1, futures2, spot;
     client->request({.host = "fapi.binance.com", .target = "/fapi/v1/time"},
@@ -223,15 +244,18 @@ TEST_F(LiveHttp, FuturesAndSpotServerTimeWithKeepAlive) {
         EXPECT_NE((**r)->body.find("serverTime"), std::string::npos) << (**r)->body;
     }
     EXPECT_EQ(client->connections_opened(), 2u);  // one per host, futures one reused
-    EXPECT_GT(limiter.used("fapi.binance.com", 1min, false, std::chrono::system_clock::now()), 0);
-    EXPECT_GT(limiter.used("api.binance.com", 1min, false, std::chrono::system_clock::now()), 0);
+    // All response headers come back, names in lower case.
+    bool has_content_type = false;
+    for (const auto& [name, value] : (*futures1)->headers) {
+        if (name == "content-type") has_content_type = true;
+    }
+    EXPECT_TRUE(has_content_type);
 }
 
 TEST_F(LiveHttp, ErrorStatusIsReturnedAsResponse) {
     boost::asio::io_context io;
     auto tls = make_tls_context();
-    RateLimiter limiter;
-    auto client = HttpClient::create(io.get_executor(), tls, limiter, 10s);
+    auto client = HttpClient::create(io.get_executor(), tls, {.timeout = 10s});
 
     std::optional<Result<HttpResponse>> res;
     client->request(
@@ -248,11 +272,10 @@ TEST_F(LiveHttp, ErrorStatusIsReturnedAsResponse) {
 TEST_F(LiveHttp, LargeBodyArrivesGzipped) {
     boost::asio::io_context io;
     auto tls = make_tls_context();
-    RateLimiter limiter;
-    auto client = HttpClient::create(io.get_executor(), tls, limiter, 10s);
+    auto client = HttpClient::create(io.get_executor(), tls, {.timeout = 10s});
     std::optional<Result<HttpResponse>> res;
     const auto t0 = std::chrono::steady_clock::now();
-    client->request({.host = "api.binance.com", .target = "/api/v3/exchangeInfo", .weight = 20},
+    client->request({.host = "api.binance.com", .target = "/api/v3/exchangeInfo"},
                     [&](Result<HttpResponse> r) { res = std::move(r); });
     io.run();
     ASSERT_TRUE(res && res->ok()) << (res ? res->error().message : "no result");
